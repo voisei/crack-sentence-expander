@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 문장 부풀리기 (Gemini) · 풀기능 모바일 수정판
 // @namespace    https://crack.wrtn.ai
-// @version      6.16.0
+// @version      6.17.0
 // @author       me
 // @description  크랙 서버에서 최신 턴부터 거꾸로 정확히 불러오고, 채팅방별 장기기억(관계 변화·내 상태·할 일·있었던 일)을 자동 정리해 문장 부풀리기에 반영하는 경량판. Gemini 무료 키를 먼저 쓰고 한도를 다 쓰면 유료 키로 전환.
 // @match        https://crack.wrtn.ai/*
@@ -22,6 +22,24 @@
     'use strict';
 
     /*
+     * v6.17.0
+     * - ➕➖ 페르소나·문체 칸을 원하는 만큼 늘리고 뺄 수 있다(각 최대 10칸).
+     *   칸에 쓰는 내용은 손을 멈추면 자동 저장된다. 꺼 둔 칸은 흐리게 보인다.
+     * - 📱 모바일 버벅임 줄이기
+     *   · 첫 턴 전 화면을 계속 지켜보던 감시(MutationObserver)를 없앴다.
+     *     턴 번호가 없는 채팅방에서는 이 감시가 끝나지 않고, 답장이 올라오는 동안
+     *     1.5초마다 화면 배치를 다시 계산시키고 있었다. 이제 필요할 때 한 번만 읽는다.
+     *   · 스크롤로 주소창이 접힐 때마다 위치를 다시 계산하던 것을 묶어서 한 번만 하고,
+     *     화면 크기가 그대로면 건너뛴다. 의미 없던 visualViewport 스크롤 감시는 뺐다.
+     *   · 창 끌기를 프레임당 한 번만 처리한다.
+     *   · 패널에서 치는 글자가 크랙 페이지의 단축키 처리로 새지 않게 막는다.
+     *   · 시간 계산용 날짜 포맷터를 매번 새로 만들지 않고 재사용한다.
+     * - 🔄 설정 내보내기 코드 짧게
+     *   · 압축 코드(CSE2) + 모델 목록 제외 + 장기기억·비용 기록·API 키는 체크로 선택.
+     *   · 코드를 화면 칸에 쏟아내지 않고 바로 복사한다. 휴대폰이 막으면 한 번 더 누르면 복사.
+     *   · 💾 파일로 저장 / 📂 파일 불러오기. 칸이 비어 있으면 📥 가져오기가 클립보드에서 바로 읽는다.
+     *   · 예전 코드(CSE1)도 그대로 가져올 수 있다.
+     *
      * v6.16.0
      * - 🧠 장기기억 적용 체크: 끄면 늘리기·페르소나 추천에 장기기억을 넣지 않고 자동 정리도 쉰다.
      * - 🚫 구글이 막은 요청(PROHIBITED_CONTENT 등)을 기록해, 같은 대화·기억·설정으로 다시 누르면
@@ -94,11 +112,12 @@
     const K_COST_REQ_COUNT = 'se_cost_request_count';
     const K_COST_LOG = 'se_cost_log';
 
+    const K_SYNC_OPTS = 'se_sync_opts_v1';       /* 내보내기 체크(키·기억·비용) */
+
     const PANEL_ID = 'se-panel';
     const FAB_ID = 'se-fab';
     const EDGE = 12;
-    const PERSONA_SLOTS = 3;
-    const STYLE_SLOTS = 3;
+    const SLOT_MAX = 10;                         /* 페르소나·문체 칸 최대 개수 */
     const CTX_CACHE_LIMIT = 40;
     const STORY_BOOTSTRAP_LIMIT = 6;
     const TURN_SAMPLE = 8;
@@ -132,6 +151,25 @@
         events: 120
     };
 
+    /* 설정 동기화에 넣을 항목.
+     * 모델 목록은 다시 불러오면 되므로 빼서 코드를 짧게 한다. */
+    const SYNC_BASE_KEYS = [
+        K_MODEL, K_PERSONAS, K_PERSONA_HINT, K_STYLES,
+        K_NAME, K_POV, K_LENGTH, K_CTX_N,
+        K_COST_ON, K_COST_USDKRW,
+        K_MEM_AUTO, K_MEM_EVERY, K_MEM_USE
+    ];
+    const SYNC_SECRET_KEYS = [K_APIKEY, K_APIKEY_FREE];
+    const SYNC_COST_KEYS = [
+        K_COST_TOTAL_USD, K_COST_TOTAL_IN, K_COST_TOTAL_OUT,
+        K_COST_REQ_COUNT, K_COST_LOG
+    ];
+    /* 가져오기는 예전 코드에 들어 있던 항목까지 받아 준다. */
+    const SYNC_IMPORT_KEYS = [
+        ...SYNC_BASE_KEYS, ...SYNC_SECRET_KEYS, ...SYNC_COST_KEYS,
+        K_MODELLIST, K_CTX_ON
+    ];
+
     const DEFAULT_MODELS = [
         { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
         { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
@@ -157,7 +195,6 @@
         }
     };
 
-    let bootstrapObserver = null;
     let bootstrapTimer = null;
     let routeTimer = null;
     let lastUrl = location.href;
@@ -234,36 +271,43 @@
         return Math.max(min, Math.min(max, value));
     }
 
-    function copyToClipboard(text) {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-            return navigator.clipboard.writeText(text);
+    /* 화면에 안 보이는 임시 칸으로 복사하는 예비 방법 (iOS 포함) */
+    function copyByTextarea(text) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.cssText =
+            'position:fixed;top:0;left:0;width:1px;height:1px;' +
+            'opacity:0;font-size:16px;border:0;padding:0;';
+        document.body.appendChild(ta);
+
+        let ok = false;
+        try {
+            ta.focus();
+            ta.select();
+            try {
+                ta.setSelectionRange(0, text.length);
+            } catch (_) {}
+            ok = document.execCommand('copy');
+        } catch (_) {
+            ok = false;
+        } finally {
+            ta.remove();
         }
 
-        return new Promise((resolve, reject) => {
-            const ta = document.createElement('textarea');
-            ta.value = text;
-            ta.style.position = 'fixed';
-            ta.style.opacity = '0';
-            document.body.appendChild(ta);
-            ta.select();
-
-            try {
-                document.execCommand('copy');
-                resolve();
-            } catch (error) {
-                reject(error);
-            } finally {
-                ta.remove();
-            }
-        });
+        return ok;
     }
 
-    function b64encUtf8(value) {
-        return btoa(unescape(encodeURIComponent(value)));
-    }
+    function copyToClipboard(text) {
+        const fallback = () => copyByTextarea(text)
+            ? Promise.resolve()
+            : Promise.reject(new Error('복사 실패'));
 
-    function b64decUtf8(value) {
-        return decodeURIComponent(escape(atob(value)));
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            return navigator.clipboard.writeText(text).catch(fallback);
+        }
+
+        return fallback();
     }
 
     /* 긴 목록에서 앞쪽 size개 + 뒤쪽 size개의 인덱스만 고른다. */
@@ -277,6 +321,119 @@
         for (let i = 0; i < size; i++) out.push(i);
         for (let i = length - size; i < length; i++) out.push(i);
         return out;
+    }
+
+    /* =========================
+     * 설정 코드 압축 / 풀기
+     * ========================= */
+    function bytesToBase64(bytes, urlSafe) {
+        let binary = '';
+        const CHUNK = 0x8000;
+
+        for (let i = 0; i < bytes.length; i += CHUNK) {
+            binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+        }
+
+        const b64 = btoa(binary);
+        return urlSafe
+            ? b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+            : b64;
+    }
+
+    function base64ToBytes(text) {
+        /* 메신저가 끼워 넣은 줄바꿈·공백 등은 버린다. 일반/URL용 base64 둘 다 읽는다. */
+        let b64 = String(text || '')
+            .replace(/[^A-Za-z0-9+/=_-]/g, '')
+            .replace(/-/g, '+')
+            .replace(/_/g, '/')
+            .replace(/=+$/, '');
+
+        while (b64.length % 4) b64 += '=';
+
+        const binary = atob(b64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        return bytes;
+    }
+
+    function canCompress() {
+        return (
+            typeof CompressionStream === 'function' &&
+            typeof DecompressionStream === 'function' &&
+            typeof Blob === 'function' &&
+            typeof Response === 'function' &&
+            typeof Blob.prototype.stream === 'function'
+        );
+    }
+
+    async function pipeBytes(bytes, stream) {
+        const piped = new Blob([bytes]).stream().pipeThrough(stream);
+        return new Uint8Array(await new Response(piped).arrayBuffer());
+    }
+
+    async function encodeSyncCode(payload) {
+        const bytes = new TextEncoder().encode(JSON.stringify(payload));
+
+        if (canCompress()) {
+            try {
+                const packed = await pipeBytes(bytes, new CompressionStream('deflate'));
+                return 'CSE2:' + bytesToBase64(packed, true);
+            } catch (_) {}
+        }
+
+        /* 압축을 못 하는 브라우저는 예전 형식으로 (예전 버전에서도 읽힘) */
+        return 'CSE1:' + bytesToBase64(bytes, false);
+    }
+
+    async function decodeSyncCode(raw) {
+        const text = String(raw || '')
+            .trim()
+            .replace(/^```(?:txt|json|js)?/i, '')
+            .replace(/```$/i, '')
+            .trim();
+
+        const prefix = text.slice(0, 5).toUpperCase();
+
+        if (prefix === 'CSE2:') {
+            if (!canCompress()) {
+                throw new Error('이 브라우저는 압축 코드를 못 풀어요');
+            }
+            const bytes = base64ToBytes(text.slice(5));
+            const unpacked = await pipeBytes(bytes, new DecompressionStream('deflate'));
+            return JSON.parse(new TextDecoder().decode(unpacked));
+        }
+
+        if (prefix === 'CSE1:') {
+            return JSON.parse(new TextDecoder().decode(base64ToBytes(text.slice(5))));
+        }
+
+        return JSON.parse(text);
+    }
+
+    function downloadTextFile(filename, text) {
+        const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+
+        link.href = url;
+        link.download = filename;
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        link.click();
+
+        setTimeout(() => {
+            link.remove();
+            URL.revokeObjectURL(url);
+        }, 4000);
+    }
+
+    function readFileText(file) {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => reject(new Error('파일을 읽지 못했어요.'));
+            reader.readAsText(file);
+        });
     }
 
     /* =========================
@@ -311,37 +468,38 @@
     }
 
     /* =========================
-     * 페르소나 / 문체 슬롯
+     * 페르소나 / 문체 칸 (개수 자유, 최대 SLOT_MAX)
      * ========================= */
-    function normalizeSlots(raw, count, prefix) {
-        const result = [];
+    function normalizeSlots(raw, minCount) {
+        const list = Array.isArray(raw) ? raw.slice(0, SLOT_MAX) : [];
+        const result = list.map(item => ({
+            on: !!(item && item.on),
+            name: item && item.name != null ? String(item.name) : '',
+            text: item && item.text != null ? String(item.text) : ''
+        }));
 
-        for (let i = 0; i < count; i++) {
-            const item = Array.isArray(raw) ? raw[i] : null;
-
-            result.push({
-                on: !!(item && item.on),
-                name: item && item.name ? String(item.name) : prefix + ' ' + (i + 1),
-                text: item && item.text ? String(item.text) : ''
-            });
+        while (result.length < minCount) {
+            result.push({ on: false, name: '', text: '' });
         }
 
         return result;
     }
 
+    /* 0번 칸은 맨 위 "추천 페르소나" 자리라서 항상 있다. */
     function getPersonaSlots() {
-        return normalizeSlots(
-            GM_getValue(K_PERSONAS, []),
-            PERSONA_SLOTS,
-            '페르소나'
-        );
+        return normalizeSlots(GM_getValue(K_PERSONAS, null), 1);
     }
 
     function getStyleSlots() {
-        return normalizeSlots(
-            GM_getValue(K_STYLES, []),
-            STYLE_SLOTS,
-            '문체'
+        const raw = GM_getValue(K_STYLES, null);
+        /* 한 번도 저장한 적 없으면 빈 칸 하나를 보여 준다. 다 뺐으면 0칸 그대로. */
+        return normalizeSlots(raw, Array.isArray(raw) ? 0 : 1);
+    }
+
+    /* 내보내기용: 내용이 빈 칸은 뺀다(앞쪽 keepFirst칸은 자리 유지). */
+    function compactSlots(list, keepFirst) {
+        return normalizeSlots(list, 0).filter((item, index) =>
+            index < keepFirst || item.text.trim()
         );
     }
 
@@ -1030,18 +1188,15 @@
         if (changed) GM_setValue(key, next);
     }
 
-    /* 채팅 턴이 하나라도 있는지 양 끝 일부만 보고 판단한다. */
+    /* 대화가 이미 시작됐는지 가볍게 판단한다.
+     * 메시지 묶음이 2개 이상(첫 인사 + 유저 메시지)이면 시작된 것으로 본다.
+     * 예전에는 "턴 N" 표시만 찾아서, 그 표시가 없는 채팅방에서는 끝없이 "시작 전"으로 판단했다. */
     function hasAnyChatTurn() {
         const groups = document.querySelectorAll('[data-message-group-id]');
         if (!groups.length) return false;
+        if (groups.length >= 2) return true;
 
-        for (const index of sampleIndexes(groups.length, 6)) {
-            if (Number.isFinite(extractTurnNumber(getRawNodeText(groups[index])))) {
-                return true;
-            }
-        }
-
-        return false;
+        return Number.isFinite(extractTurnNumber(getRawNodeText(groups[0])));
     }
 
     function collectStoryBootstrap() {
@@ -1088,45 +1243,26 @@
         return getStoryBootstrap();
     }
 
-    /* 첫 턴 전(프롤로그만 있는 상태)에만 가볍게 지켜보고,
-     * 채팅 턴이 생기면 즉시 감시를 끈다. 긴 채팅에서는 아예 돌지 않는다. */
-    function stopBootstrapWatch() {
-        if (bootstrapObserver) {
-            bootstrapObserver.disconnect();
-            bootstrapObserver = null;
-        }
-        if (bootstrapTimer) {
-            clearTimeout(bootstrapTimer);
+    /* 시작 장면은 화면을 계속 지켜보지 않고, 페이지가 자리 잡은 뒤 한가할 때 한 번만 읽는다.
+     * (버튼을 누를 때도 필요하면 다시 읽는다.) */
+    function scheduleStoryBootstrap(delay) {
+        if (bootstrapTimer) clearTimeout(bootstrapTimer);
+
+        bootstrapTimer = setTimeout(() => {
             bootstrapTimer = null;
-        }
-    }
 
-    function watchStoryBootstrap() {
-        stopBootstrapWatch();
+            const job = () => {
+                try {
+                    if (getStoryId() && !hasAnyChatTurn()) collectStoryBootstrap();
+                } catch (_) {}
+            };
 
-        if (!getStoryId() || hasAnyChatTurn()) return;
-
-        collectStoryBootstrap();
-
-        bootstrapObserver = new MutationObserver(() => {
-            if (bootstrapTimer) return;
-
-            bootstrapTimer = setTimeout(() => {
-                bootstrapTimer = null;
-
-                if (!getStoryId() || hasAnyChatTurn()) {
-                    stopBootstrapWatch();
-                    return;
-                }
-
-                collectStoryBootstrap();
-            }, 1500);
-        });
-
-        bootstrapObserver.observe(document.body, {
-            childList: true,
-            subtree: true
-        });
+            if (typeof requestIdleCallback === 'function') {
+                requestIdleCallback(job, { timeout: 3000 });
+            } else {
+                job();
+            }
+        }, Number.isFinite(delay) ? delay : 2000);
     }
 
     function deriveContextRecords(newestFirst, maxN) {
@@ -1690,6 +1826,10 @@
         return K_MEM_BASE + '::' + (getCrackChatId() || getCurrentRoomKey());
     }
 
+    function isMemoryStorageKey(key) {
+        return String(key).startsWith(K_MEM_BASE + '::');
+    }
+
     function cleanMemText(value, max) {
         return String(value == null ? '' : value)
             .replace(/\s+/g, ' ')
@@ -1779,6 +1919,12 @@
             .slice(-MEM_LIMITS.events);
 
         return mem;
+    }
+
+    function isMemoryEmpty(mem) {
+        return !mem ||
+            (!mem.relationships.length && !mem.userState.length &&
+                !mem.todos.length && !mem.events.length);
     }
 
     function getMemory() {
@@ -2207,6 +2353,73 @@
     }
 
     /* =========================
+     * 설정 동기화 (내보내기 / 가져오기)
+     * ========================= */
+    function getSyncOpts() {
+        const saved = GM_getValue(K_SYNC_OPTS, null);
+        return {
+            keys: !saved || saved.keys !== false,
+            mem: !!(saved && saved.mem),
+            cost: !!(saved && saved.cost)
+        };
+    }
+
+    async function buildExportCode(opts) {
+        const data = {};
+        const put = key => {
+            const value = GM_getValue(key, null);
+            if (value === null || value === undefined || value === '') return;
+            data[key] = value;
+        };
+
+        SYNC_BASE_KEYS.forEach(put);
+        if (opts.keys) SYNC_SECRET_KEYS.forEach(put);
+        if (opts.cost) SYNC_COST_KEYS.forEach(put);
+
+        if (Array.isArray(data[K_PERSONAS])) data[K_PERSONAS] = compactSlots(data[K_PERSONAS], 1);
+        if (Array.isArray(data[K_STYLES])) data[K_STYLES] = compactSlots(data[K_STYLES], 0);
+
+        let rooms = 0;
+        if (opts.mem && typeof GM_listValues === 'function') {
+            try {
+                (GM_listValues() || []).filter(isMemoryStorageKey).forEach(key => {
+                    const mem = sanitizeMemory(GM_getValue(key, null));
+                    if (isMemoryEmpty(mem)) return;
+                    data[key] = mem;
+                    rooms++;
+                });
+            } catch (_) {}
+        }
+
+        const code = await encodeSyncCode({ version: 2, app: 'crack-se', data });
+        return { code, rooms };
+    }
+
+    function applySyncData(parsed) {
+        if (!parsed || typeof parsed !== 'object' || !parsed.data || typeof parsed.data !== 'object') {
+            throw new Error('설정 데이터가 없어요');
+        }
+
+        const data = parsed.data;
+        let settingsCount = 0;
+        let rooms = 0;
+
+        SYNC_IMPORT_KEYS.forEach(key => {
+            if (Object.prototype.hasOwnProperty.call(data, key)) {
+                GM_setValue(key, data[key]);
+                settingsCount++;
+            }
+        });
+
+        Object.keys(data).filter(isMemoryStorageKey).forEach(key => {
+            GM_setValue(key, sanitizeMemory(data[key]));
+            rooms++;
+        });
+
+        return { settingsCount, rooms };
+    }
+
+    /* =========================
      * 프롬프트
      * ========================= */
     function extractSceneFocus(text) {
@@ -2514,15 +2727,21 @@
         ).trim();
     }
 
+    /* 날짜 포맷터는 만들 때 비용이 커서 한 번만 만들어 재사용한다. */
+    let pacificFormatter = null;
+
     function pacificDate(time) {
         const when = new Date(Number.isFinite(time) ? time : Date.now());
         try {
-            return new Intl.DateTimeFormat('en-CA', {
-                timeZone: 'America/Los_Angeles',
-                year: 'numeric',
-                month: '2-digit',
-                day: '2-digit'
-            }).format(when);
+            if (!pacificFormatter) {
+                pacificFormatter = new Intl.DateTimeFormat('en-CA', {
+                    timeZone: 'America/Los_Angeles',
+                    year: 'numeric',
+                    month: '2-digit',
+                    day: '2-digit'
+                });
+            }
+            return pacificFormatter.format(when);
         } catch (_) {
             return new Date(when.getTime() - 8 * 3600000).toISOString().slice(0, 10);
         }
@@ -3307,7 +3526,8 @@
             border-radius: 15px;
             box-shadow: 0 12px 40px rgba(0,0,0,.45);
             font-size: 13px;
-            contain: layout style;
+            /* 패널 안 변화가 크랙 페이지 전체 재계산으로 번지지 않게 가둔다. */
+            contain: layout style paint;
         }
 
         #se-head {
@@ -3510,6 +3730,7 @@
         }
 
         .se-btn-row button,
+        .se-btn-row label.se-file-btn,
         .se-secondary {
             flex: 1;
             min-height: 38px;
@@ -3521,6 +3742,24 @@
             font-size: 11px;
             font-weight: 750;
             cursor: pointer;
+        }
+
+        .se-btn-row label.se-file-btn {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            text-align: center;
+            user-select: none;
+        }
+
+        #${PANEL_ID} #se-import-input {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            padding: 0;
+            border: 0;
+            opacity: 0;
+            pointer-events: none;
         }
 
         #se-cost-top {
@@ -3630,6 +3869,7 @@
             display: flex;
             align-items: center;
             justify-content: space-between;
+            gap: 6px;
             list-style: none;
             padding: 9px;
             cursor: pointer;
@@ -3644,6 +3884,7 @@
 
         details.se-section > summary::after {
             content: "열기";
+            flex: 0 0 auto;
             padding: 2px 7px;
             border: 1px solid #454b60;
             border-radius: 999px;
@@ -3655,12 +3896,28 @@
             content: "닫기";
         }
 
+        .se-count {
+            color: #9da2b6;
+            font-size: 10.5px;
+            font-weight: 700;
+        }
+
         .se-section-body {
             display: flex;
             flex-direction: column;
             gap: 7px;
             padding: 8px;
             border-top: 1px solid rgba(148,163,184,.17);
+        }
+
+        .se-slot-list {
+            display: flex;
+            flex-direction: column;
+            gap: 7px;
+        }
+
+        .se-slot-list:empty {
+            display: none;
         }
 
         .se-slot {
@@ -3671,6 +3928,12 @@
             border: 1px solid #363b4d;
             border-radius: 9px;
             background: #181a21;
+        }
+
+        /* 꺼 둔 칸은 흐리게: 적용 안 되는 칸이 한눈에 보이게 */
+        .se-slot.off .se-slot-name,
+        .se-slot.off .se-slot-text {
+            opacity: .5;
         }
 
         .se-slot-head,
@@ -3693,6 +3956,40 @@
             flex: 1 1 130px;
         }
 
+        .se-slot-head .se-slot-name {
+            flex: 1 1 0;
+        }
+
+        .se-slot-del {
+            flex: 0 0 auto;
+            width: 38px;
+            min-height: 34px;
+            padding: 0;
+            border: 1px solid #5b3946;
+            border-radius: 8px;
+            background: #2a1d24;
+            color: #ffb3c1;
+            font-size: 13px;
+            cursor: pointer;
+        }
+
+        .se-add-btn {
+            width: 100%;
+            min-height: 38px;
+            border: 1px dashed #5a6180;
+            border-radius: 9px;
+            background: transparent;
+            color: #cfd3ff;
+            font-size: 12px;
+            font-weight: 800;
+            cursor: pointer;
+        }
+
+        .se-add-btn:disabled {
+            opacity: .45;
+            cursor: default;
+        }
+
         .se-inline-number {
             width: 72px !important;
             flex: 0 0 auto;
@@ -3709,7 +4006,8 @@
         }
 
         #se-sync-box {
-            min-height: 70px !important;
+            min-height: 60px !important;
+            max-height: 120px !important;
         }
 
         #se-mem-chip {
@@ -3847,6 +4145,9 @@
             cursor: pointer;
             touch-action: none;
             user-select: none;
+            /* 자기 레이어를 따로 가져서, 채팅을 스크롤할 때 그림자를 다시 그리지 않게 한다. */
+            will-change: transform;
+            contain: layout style paint;
         }
 
         @media (pointer: coarse), (max-width: 700px) {
@@ -3908,65 +4209,12 @@
     /* =========================
      * UI 생성
      * ========================= */
-    function slotHTML(type, count, label) {
-        let html = '';
-
-        for (let i = 0; i < count; i++) {
-            html += `
-                <div class="se-slot">
-                    <div class="se-slot-head">
-                        <input type="checkbox" id="se-${type}-on-${i}">
-                        <input
-                            class="se-slot-name"
-                            id="se-${type}-name-${i}"
-                            type="text"
-                            placeholder="${label} ${i + 1} 이름"
-                        >
-                    </div>
-                    <textarea
-                        class="${type === 'style' ? 'se-style-box' : ''}"
-                        id="se-${type}-text-${i}"
-                        placeholder="${label} 내용을 입력하세요"
-                    ></textarea>
-                </div>
-            `;
-        }
-
-        return html;
-    }
-
-    function slotHTMLRange(type, start, end, label) {
-        let html = '';
-
-        for (let i = start; i < end; i++) {
-            html += `
-                <div class="se-slot">
-                    <div class="se-slot-head">
-                        <input type="checkbox" id="se-${type}-on-${i}">
-                        <input
-                            class="se-slot-name"
-                            id="se-${type}-name-${i}"
-                            type="text"
-                            placeholder="${label} ${i + 1} 이름"
-                        >
-                    </div>
-                    <textarea
-                        id="se-${type}-text-${i}"
-                        placeholder="${label} 내용을 입력하세요"
-                    ></textarea>
-                </div>
-            `;
-        }
-
-        return html;
-    }
-
     function buildUI() {
         const panel = document.createElement('div');
         panel.id = PANEL_ID;
         panel.innerHTML = `
             <div id="se-head">
-                <span id="se-title">✨ 문장 부풀리기 · v6.16.0</span>
+                <span id="se-title">✨ 문장 부풀리기 · v6.17.0</span>
                 <button id="se-gear" type="button" title="설정">⚙️</button>
                 <button id="se-close" type="button" title="닫기">✕</button>
             </div>
@@ -4139,17 +4387,21 @@
                     </div>
                 </details>
 
-                <details class="se-section">
-                    <summary>🎭 추가 페르소나 2·3번</summary>
+                <details class="se-section" id="se-persona-section">
+                    <summary><span>🎭 추가 페르소나 <span class="se-count" id="se-persona-count"></span></span></summary>
                     <div class="se-section-body">
-                        ${slotHTMLRange('persona', 1, PERSONA_SLOTS, '페르소나')}
+                        <div class="se-label">체크한 칸만 늘리기에 들어가요. ➖로 빼고 ➕로 더해요. 쓰는 대로 저장돼요.</div>
+                        <div class="se-slot-list" id="se-persona-list"></div>
+                        <button type="button" class="se-add-btn" id="se-persona-add">➕ 페르소나 칸 추가</button>
                     </div>
                 </details>
 
                 <details class="se-section" id="se-style-section">
-                    <summary>✍️ 문체 규칙</summary>
+                    <summary><span>✍️ 문체 규칙 <span class="se-count" id="se-style-count"></span></span></summary>
                     <div class="se-section-body">
-                        ${slotHTML('style', STYLE_SLOTS, '문체')}
+                        <div class="se-label">체크한 칸만 적용돼요. ➖로 빼고 ➕로 더해요. 쓰는 대로 저장돼요.</div>
+                        <div class="se-slot-list" id="se-style-list"></div>
+                        <button type="button" class="se-add-btn" id="se-style-add">➕ 문체 칸 추가</button>
                     </div>
                 </details>
 
@@ -4204,18 +4456,43 @@
                     </div>
                 </details>
 
-                <details class="se-section">
-                    <summary>🔄 설정 동기화</summary>
+                <details class="se-section" id="se-sync-section">
+                    <summary>🔄 설정 동기화 (다른 기기로 옮기기)</summary>
                     <div class="se-section-body">
+                        <div class="se-label">같이 옮길 것</div>
+                        <label class="se-check-row" for="se-sync-keys">
+                            <input type="checkbox" id="se-sync-keys">
+                            <span>🔑 API 키</span>
+                        </label>
+                        <label class="se-check-row" for="se-sync-mem">
+                            <input type="checkbox" id="se-sync-mem">
+                            <span>🧠 장기기억 (모든 채팅방)</span>
+                            <span class="se-check-sub">코드가 가장 길어지는 부분이에요. 필요할 때만 켜세요.</span>
+                        </label>
+                        <label class="se-check-row" for="se-sync-cost">
+                            <input type="checkbox" id="se-sync-cost">
+                            <span>💸 비용 기록</span>
+                        </label>
+
+                        <div class="se-btn-row">
+                            <button id="se-export" type="button">📤 코드 복사</button>
+                            <button id="se-export-file" type="button">💾 파일로 저장</button>
+                        </div>
+
                         <textarea
                             id="se-sync-box"
-                            placeholder="내보내기 코드를 복사하거나 다른 기기의 코드를 붙여넣으세요."
+                            placeholder="다른 기기에서 복사한 코드를 여기에 붙여넣고 📥 가져오기 (칸이 비어 있으면 클립보드에서 바로 읽어요)"
                         ></textarea>
 
                         <div class="se-btn-row">
-                            <button id="se-export" type="button">📤 내보내기</button>
                             <button id="se-import" type="button">📥 가져오기</button>
+                            <label class="se-file-btn" for="se-import-input">📂 파일 불러오기</label>
                         </div>
+                        <input
+                            id="se-import-input"
+                            type="file"
+                            accept=".txt,.json,text/plain,application/json"
+                        >
 
                         <div id="se-sync-status"></div>
                     </div>
@@ -4316,6 +4593,8 @@
         }
     }
 
+    /* 끄는 동안 위치 계산은 프레임당 한 번만 한다.
+     * 크기·화면 정보는 누를 때 한 번만 읽어 둔다(움직일 때마다 배치를 다시 읽지 않음). */
     function makeDraggable(element, handle, saveKey, isPanel, onTap) {
         let dragging = false;
         let moved = false;
@@ -4324,6 +4603,36 @@
         let offsetY = 0;
         let startX = 0;
         let startY = 0;
+        let lastX = 0;
+        let lastY = 0;
+        let width = 0;
+        let height = 0;
+        let viewport = null;
+        let frameQueued = false;
+
+        function applyMove() {
+            frameQueued = false;
+            if (!dragging || !moved || !viewport) return;
+
+            const left = clamp(
+                lastX - offsetX,
+                viewport.left + EDGE,
+                viewport.left + viewport.width - width - EDGE
+            );
+
+            const top = clamp(
+                lastY - offsetY,
+                viewport.top + EDGE,
+                viewport.top + viewport.height -
+                    Math.min(height, isPanel ? 90 : height) -
+                    EDGE
+            );
+
+            element.style.left = Math.round(left) + 'px';
+            element.style.top = Math.round(top) + 'px';
+            element.style.right = 'auto';
+            element.style.bottom = 'auto';
+        }
 
         handle.addEventListener('pointerdown', event => {
             if (isPanel && event.target.closest('button')) return;
@@ -4335,8 +4644,11 @@
             const rect = element.getBoundingClientRect();
             offsetX = event.clientX - rect.left;
             offsetY = event.clientY - rect.top;
-            startX = event.clientX;
-            startY = event.clientY;
+            startX = lastX = event.clientX;
+            startY = lastY = event.clientY;
+            width = rect.width || element.offsetWidth;
+            height = rect.height || element.offsetHeight;
+            viewport = getViewport();
 
             try {
                 handle.setPointerCapture(pointerId);
@@ -4348,37 +4660,22 @@
         handle.addEventListener('pointermove', event => {
             if (!dragging || event.pointerId !== pointerId) return;
 
+            lastX = event.clientX;
+            lastY = event.clientY;
+
             if (
-                Math.abs(event.clientX - startX) +
-                Math.abs(event.clientY - startY) > 9
+                !moved &&
+                Math.abs(lastX - startX) + Math.abs(lastY - startY) > 9
             ) {
                 moved = true;
             }
 
             if (!moved) return;
 
-            const viewport = getViewport();
-            const width = element.offsetWidth;
-            const height = element.offsetHeight;
-
-            const left = clamp(
-                event.clientX - offsetX,
-                viewport.left + EDGE,
-                viewport.left + viewport.width - width - EDGE
-            );
-
-            const top = clamp(
-                event.clientY - offsetY,
-                viewport.top + EDGE,
-                viewport.top + viewport.height -
-                    Math.min(height, isPanel ? 90 : height) -
-                    EDGE
-            );
-
-            element.style.left = left + 'px';
-            element.style.top = top + 'px';
-            element.style.right = 'auto';
-            element.style.bottom = 'auto';
+            if (!frameQueued) {
+                frameQueued = true;
+                requestAnimationFrame(applyMove);
+            }
 
             event.preventDefault();
         }, { passive: false });
@@ -4392,6 +4689,9 @@
             ) {
                 return;
             }
+
+            /* 아직 그리지 못한 마지막 위치를 먼저 반영한다. */
+            if (frameQueued) applyMove();
 
             dragging = false;
             pointerId = null;
@@ -4458,6 +4758,12 @@
         let lastResult = '';
         let statusTimer = null;
 
+        /* 패널에서 누르는 키가 크랙 페이지의 단축키 처리로 새지 않게 한다.
+         * (글자를 칠 때마다 페이지 쪽 처리까지 돌아가는 것을 막아 입력이 가벼워진다.) */
+        ['keydown', 'keyup', 'keypress'].forEach(type => {
+            panel.addEventListener(type, event => event.stopPropagation());
+        });
+
         function flash(message, error) {
             status.textContent = message || '';
             status.classList.toggle('err', !!error);
@@ -4481,43 +4787,304 @@
             costDetail.textContent = getCostSummaryText();
         }
 
-        function loadSlots(type, values, count) {
-            for (let i = 0; i < count; i++) {
-                const item = values[i];
+        /* =========================
+         * 페르소나 / 문체 칸 (➕ 추가 · ➖ 빼기)
+         * ========================= */
+        const featuredOn = $('#se-persona-on-0');
+        const featuredName = $('#se-persona-name-0');
+        const featuredText = $('#se-persona-text-0');
+        const styleSection = $('#se-style-section');
+        const styleList = $('#se-style-list');
 
-                $('#se-' + type + '-on-' + i).checked = !!item.on;
-                $('#se-' + type + '-name-' + i).value = item.name || '';
-                $('#se-' + type + '-text-' + i).value = item.text || '';
+        const slotState = {
+            persona: getPersonaSlots(),
+            style: getStyleSlots()
+        };
+
+        const SLOT_INFO = {
+            persona: {
+                label: '페르소나',
+                start: 1,                       /* 0번은 맨 위 추천 칸이라 목록에서 뺀다 */
+                list: $('#se-persona-list'),
+                add: $('#se-persona-add'),
+                count: $('#se-persona-count')
+            },
+            style: {
+                label: '문체',
+                start: 0,
+                list: styleList,
+                add: $('#se-style-add'),
+                count: $('#se-style-count')
             }
+        };
+
+        let slotSaveTimer = null;
+
+        function readFeatured() {
+            slotState.persona[0] = {
+                on: featuredOn.checked,
+                name: featuredName.value,
+                text: featuredText.value
+            };
         }
 
-        function collectSlots(type, count, prefix) {
-            const result = [];
-
-            for (let i = 0; i < count; i++) {
-                result.push({
-                    on: $('#se-' + type + '-on-' + i).checked,
-                    name:
-                        $('#se-' + type + '-name-' + i).value.trim() ||
-                        prefix + ' ' + (i + 1),
-                    text: $('#se-' + type + '-text-' + i).value
-                });
+        function cancelSlotSave() {
+            if (slotSaveTimer) {
+                clearTimeout(slotSaveTimer);
+                slotSaveTimer = null;
             }
-
-            return result;
         }
 
         function saveSlots() {
-            GM_setValue(
-                K_PERSONAS,
-                collectSlots('persona', PERSONA_SLOTS, '페르소나')
-            );
-
-            GM_setValue(
-                K_STYLES,
-                collectSlots('style', STYLE_SLOTS, '문체')
-            );
+            cancelSlotSave();
+            readFeatured();
+            GM_setValue(K_PERSONAS, slotState.persona.map(item => ({ ...item })));
+            GM_setValue(K_STYLES, slotState.style.map(item => ({ ...item })));
+            updateSlotCounts();
         }
+
+        /* 글자 칠 때마다 저장하지 않고, 손을 멈추면 한 번 저장한다. */
+        function saveSlotsSoon() {
+            cancelSlotSave();
+            slotSaveTimer = setTimeout(saveSlots, 600);
+        }
+
+        function updateSlotCounts() {
+            ['persona', 'style'].forEach(type => {
+                const info = SLOT_INFO[type];
+                const items = slotState[type].slice(info.start);
+                const applied = items.filter(item => item.on && item.text.trim()).length;
+                const full = slotState[type].length >= SLOT_MAX;
+
+                info.count.textContent = items.length
+                    ? '· 적용 ' + applied + ' / ' + items.length + '칸'
+                    : '· 비어 있음';
+
+                info.add.disabled = full;
+                info.add.textContent = full
+                    ? '칸은 ' + (SLOT_MAX - info.start) + '개까지 만들 수 있어요'
+                    : '➕ ' + info.label + ' 칸 추가';
+            });
+        }
+
+        function buildSlotEl(type, index) {
+            const info = SLOT_INFO[type];
+            const item = slotState[type][index];
+
+            const wrap = document.createElement('div');
+            wrap.className = 'se-slot' + (item.on ? '' : ' off');
+            wrap.dataset.type = type;
+            wrap.dataset.index = String(index);
+
+            const head = document.createElement('div');
+            head.className = 'se-slot-head';
+
+            const on = document.createElement('input');
+            on.type = 'checkbox';
+            on.className = 'se-slot-on';
+            on.checked = item.on;
+            on.title = '체크하면 적용돼요';
+
+            const name = document.createElement('input');
+            name.type = 'text';
+            name.className = 'se-slot-name';
+            name.value = item.name;
+            name.placeholder = info.label + ' ' + (index + 1) + ' 이름 (선택)';
+
+            const del = document.createElement('button');
+            del.type = 'button';
+            del.className = 'se-slot-del';
+            del.textContent = '➖';
+            del.title = '이 칸 빼기';
+
+            head.append(on, name, del);
+
+            const text = document.createElement('textarea');
+            text.className = 'se-slot-text' + (type === 'style' ? ' se-style-box' : '');
+            text.value = item.text;
+            text.placeholder = info.label + ' 내용을 입력하세요';
+
+            wrap.append(head, text);
+            return wrap;
+        }
+
+        function renderSlotList(type) {
+            const info = SLOT_INFO[type];
+            const fragment = document.createDocumentFragment();
+
+            for (let i = info.start; i < slotState[type].length; i++) {
+                fragment.appendChild(buildSlotEl(type, i));
+            }
+
+            info.list.textContent = '';
+            info.list.appendChild(fragment);
+            updateSlotCounts();
+
+            if (type === 'style') fitAllStyleBoxes();
+        }
+
+        function slotFromEvent(event) {
+            const el = event.target && event.target.closest
+                ? event.target.closest('.se-slot')
+                : null;
+            if (!el || !el.dataset.type) return null;
+
+            const type = el.dataset.type;
+            const index = parseInt(el.dataset.index, 10);
+            const item = slotState[type] && slotState[type][index];
+
+            return item ? { el, type, index, item } : null;
+        }
+
+        function addSlot(type) {
+            const info = SLOT_INFO[type];
+            if (slotState[type].length >= SLOT_MAX) return;
+
+            slotState[type].push({ on: true, name: '', text: '' });
+            renderSlotList(type);
+            saveSlots();
+
+            const added = info.list.lastElementChild;
+            if (added && added.scrollIntoView) {
+                requestAnimationFrame(() => {
+                    added.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+                });
+            }
+        }
+
+        function removeSlot(type, index) {
+            const info = SLOT_INFO[type];
+            const item = slotState[type][index];
+            if (!item || index < info.start) return;
+
+            const title = item.name.trim() || (info.label + ' ' + (index + 1));
+            if (
+                item.text.trim() &&
+                !window.confirm('「' + title + '」 칸을 뺄까요?\n안에 쓴 내용도 같이 지워져요.')
+            ) {
+                return;
+            }
+
+            slotState[type].splice(index, 1);
+            renderSlotList(type);
+            saveSlots();
+        }
+
+        /* 문체 칸 자동 높이:
+         * - 칸이 보일 때(문체 섹션 열기, 설정 열기, 칸 추가) 내용 길이에 맞춘다.
+         * - 쓰는 중에 글이 넘치면 그만큼 늘린다. 손으로 늘린 크기는 줄이지 않는다.
+         * - 최대 높이는 화면의 60%. 그보다 길면 칸 안에서 스크롤된다. */
+        function styleBoxMax() {
+            return Math.round(getViewport().height * 0.6);
+        }
+
+        function fitStyleBox(box) {
+            if (!box || !box.offsetParent) return;
+            const minHeight = parseFloat(getComputedStyle(box).minHeight) || 160;
+            box.style.height = 'auto';
+            const next = clamp(box.scrollHeight + 2, minHeight, styleBoxMax());
+            box.style.height = next + 'px';
+        }
+
+        function growStyleBox(box) {
+            if (!box || !box.offsetParent) return;
+            if (box.scrollHeight <= box.clientHeight + 1) return;
+            const next = Math.min(box.scrollHeight + 2, styleBoxMax());
+            if (next > box.offsetHeight) box.style.height = next + 'px';
+        }
+
+        /* 글자마다 높이를 재지 않고 프레임당 한 번만 잰다. */
+        let growTarget = null;
+        function queueGrow(box) {
+            const pending = !!growTarget;
+            growTarget = box;
+            if (pending) return;
+
+            requestAnimationFrame(() => {
+                const target = growTarget;
+                growTarget = null;
+                growStyleBox(target);
+            });
+        }
+
+        function fitAllStyleBoxes() {
+            if (!settings.classList.contains('show') || !styleSection.open) return;
+
+            requestAnimationFrame(() => {
+                styleList.querySelectorAll('textarea.se-style-box').forEach(fitStyleBox);
+            });
+        }
+
+        ['persona', 'style'].forEach(type => {
+            const info = SLOT_INFO[type];
+
+            info.list.addEventListener('input', event => {
+                const hit = slotFromEvent(event);
+                if (!hit) return;
+
+                const target = event.target;
+                if (target.classList.contains('se-slot-name')) {
+                    hit.item.name = target.value;
+                } else if (target.classList.contains('se-slot-text')) {
+                    hit.item.text = target.value;
+                    if (type === 'style') queueGrow(target);
+                } else {
+                    return;
+                }
+
+                saveSlotsSoon();
+            });
+
+            info.list.addEventListener('change', event => {
+                if (!event.target.classList.contains('se-slot-on')) return;
+                const hit = slotFromEvent(event);
+                if (!hit) return;
+
+                hit.item.on = event.target.checked;
+                hit.el.classList.toggle('off', !hit.item.on);
+                saveSlots();
+            });
+
+            info.list.addEventListener('click', event => {
+                if (!event.target.closest('.se-slot-del')) return;
+                const hit = slotFromEvent(event);
+                if (hit) removeSlot(type, hit.index);
+            });
+
+            info.add.addEventListener('click', () => addSlot(type));
+        });
+
+        styleList.addEventListener('focusin', event => {
+            const target = event.target;
+            if (target && target.classList && target.classList.contains('se-style-box')) {
+                queueGrow(target);
+            }
+        });
+
+        if (styleSection) {
+            styleSection.addEventListener('toggle', () => {
+                if (styleSection.open) fitAllStyleBoxes();
+            });
+        }
+
+        /* 맨 위 추천 페르소나 칸 */
+        featuredOn.checked = slotState.persona[0].on;
+        featuredName.value = slotState.persona[0].name;
+        featuredText.value = slotState.persona[0].text;
+        featuredName.addEventListener('input', saveSlotsSoon);
+        featuredText.addEventListener('input', saveSlotsSoon);
+        featuredOn.addEventListener('change', () => saveSlots());
+
+        renderSlotList('persona');
+        renderSlotList('style');
+
+        /* 다른 앱으로 넘어가거나 탭을 닫을 때 안 저장된 내용이 있으면 바로 저장한다. */
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden && slotSaveTimer) saveSlots();
+        });
+        window.addEventListener('pagehide', () => {
+            if (slotSaveTimer) saveSlots();
+        });
 
         function populateModels(models, selected) {
             modelSelect.innerHTML = '';
@@ -4534,6 +5101,13 @@
                 GM_getValue(K_MODEL, models[0] && models[0].id);
 
             if (wanted && models.some(model => model.id === wanted)) {
+                modelSelect.value = wanted;
+            } else if (wanted) {
+                /* 가져온 설정의 모델이 목록에 없으면 목록에 붙여서라도 유지한다. */
+                const option = document.createElement('option');
+                option.value = wanted;
+                option.textContent = wanted;
+                modelSelect.appendChild(option);
                 modelSelect.value = wanted;
             } else if (models[0]) {
                 modelSelect.value = models[0].id;
@@ -4574,50 +5148,6 @@
 
         costOn.checked = GM_getValue(K_COST_ON, true);
         costRate.value = GM_getValue(K_COST_USDKRW, 1400);
-
-        loadSlots('persona', getPersonaSlots(), PERSONA_SLOTS);
-        loadSlots('style', getStyleSlots(), STYLE_SLOTS);
-
-        /* 문체 칸 자동 높이:
-         * - 칸이 보일 때(문체 섹션 열기, 설정 열기, 칸 누르기) 내용 길이에 맞춘다.
-         * - 쓰는 중에 글이 넘치면 그만큼 늘린다. 손으로 늘린 크기는 줄이지 않는다.
-         * - 최대 높이는 화면의 60%. 그보다 길면 칸 안에서 스크롤된다. */
-        const styleBoxes = Array.from(panel.querySelectorAll('textarea.se-style-box'));
-        const styleSection = $('#se-style-section');
-
-        function styleBoxMax() {
-            return Math.round(getViewport().height * 0.6);
-        }
-
-        function fitStyleBox(box) {
-            if (!box || !box.offsetParent) return;
-            const minHeight = parseFloat(getComputedStyle(box).minHeight) || 160;
-            box.style.height = 'auto';
-            const next = clamp(box.scrollHeight + 2, minHeight, styleBoxMax());
-            box.style.height = next + 'px';
-        }
-
-        function growStyleBox(box) {
-            if (!box || !box.offsetParent) return;
-            if (box.scrollHeight <= box.clientHeight + 1) return;
-            const next = Math.min(box.scrollHeight + 2, styleBoxMax());
-            if (next > box.offsetHeight) box.style.height = next + 'px';
-        }
-
-        function fitAllStyleBoxes() {
-            requestAnimationFrame(() => styleBoxes.forEach(fitStyleBox));
-        }
-
-        styleBoxes.forEach(box => {
-            box.addEventListener('input', () => growStyleBox(box));
-            box.addEventListener('focus', () => growStyleBox(box));
-        });
-        if (styleSection) {
-            styleSection.addEventListener('toggle', () => {
-                if (styleSection.open) fitAllStyleBoxes();
-            });
-        }
-        $('#se-gear').addEventListener('click', fitAllStyleBoxes);
 
         const storedModels = GM_getValue(K_MODELLIST, DEFAULT_MODELS);
         populateModels(
@@ -4700,12 +5230,15 @@
                 settings.scrollTop = 0;
                 if (typeof refreshMemoryUI === 'function') refreshMemoryUI();
                 const resultDetails = $('#se-persona-result');
-                const personaResult = $('#se-persona-text-0');
 
                 /* 결과가 있어도 설정 전체를 가리지 않도록 기본은 접힌 상태로 연다. */
-                if (resultDetails && personaResult && personaResult.value.trim()) {
+                if (resultDetails && featuredText.value.trim()) {
                     resultDetails.open = false;
                 }
+
+                fitAllStyleBoxes();
+            } else if (slotSaveTimer) {
+                saveSlots();
             }
 
             requestAnimationFrame(() => {
@@ -4854,23 +5387,19 @@
                 '페르소나 추천',
                 (text, costInfo) => {
                     /* 추천 결과는 항상 맨 위 1번 칸에 넣는다. */
-                    const index = 0;
-                    const resultTextarea = $('#se-persona-text-0');
-
-                    $('#se-persona-on-0').checked = true;
-                    resultTextarea.value = text;
+                    featuredOn.checked = true;
+                    featuredText.value = text;
 
                     /* 결과는 접이식 영역 안에서 제한된 높이로 보여 하단 설정을 가리지 않는다. */
                     const resultDetails = $('#se-persona-result');
                     if (resultDetails) resultDetails.open = true;
-                    resultTextarea.style.height = '';
+                    featuredText.style.height = '';
 
-                    const slotNameInput = $('#se-persona-name-' + index);
                     if (
-                        !slotNameInput.value.trim() ||
-                        /^페르소나\s*\d+$/.test(slotNameInput.value.trim())
+                        !featuredName.value.trim() ||
+                        /^페르소나\s*\d+$/.test(featuredName.value.trim())
                     ) {
-                        slotNameInput.value = '자동추천 페르소나';
+                        featuredName.value = '자동추천 페르소나';
                     }
 
                     saveSlots();
@@ -4892,7 +5421,7 @@
                                 block: 'nearest'
                             });
                         }
-                        resultTextarea.scrollTop = 0;
+                        featuredText.scrollTop = 0;
                     });
                 },
                 (error, info) => {
@@ -5017,143 +5546,204 @@
             refreshCost();
         });
 
-        /* 설정 동기화 */
-        const syncKeys = [
-            K_APIKEY,
-            K_APIKEY_FREE,
-            K_MODEL,
-            K_MODELLIST,
-            K_PERSONAS,
-            K_PERSONA_HINT,
-            K_STYLES,
-            K_NAME,
-            K_POV,
-            K_LENGTH,
-            K_CTX_ON,
-            K_CTX_N,
-            K_COST_ON,
-            K_COST_USDKRW,
-            K_COST_TOTAL_USD,
-            K_COST_TOTAL_IN,
-            K_COST_TOTAL_OUT,
-            K_COST_REQ_COUNT,
-            K_COST_LOG,
-            K_MEM_AUTO,
-            K_MEM_EVERY
-        ];
+        /* =========================
+         * 설정 동기화
+         * ========================= */
+        const syncKeysBox = $('#se-sync-keys');
+        const syncMemBox = $('#se-sync-mem');
+        const syncCostBox = $('#se-sync-cost');
+        const exportButton = $('#se-export');
+        const importInput = $('#se-import-input');
+        let syncBusy = false;
+        let readyCode = '';
 
-        const isMemoryKey = key => String(key).startsWith(K_MEM_BASE + '::');
+        const savedSyncOpts = getSyncOpts();
+        syncKeysBox.checked = savedSyncOpts.keys;
+        syncMemBox.checked = savedSyncOpts.mem;
+        syncCostBox.checked = savedSyncOpts.cost;
 
-        $('#se-export').addEventListener('click', () => {
-            saveSlots();
+        function readSyncOpts() {
+            return {
+                keys: syncKeysBox.checked,
+                mem: syncMemBox.checked,
+                cost: syncCostBox.checked
+            };
+        }
 
-            const data = {};
+        function resetExportButton() {
+            readyCode = '';
+            exportButton.textContent = '📤 코드 복사';
+        }
 
-            syncKeys.forEach(key => {
-                const value = GM_getValue(key, null);
-                if (value !== null && value !== undefined) {
-                    data[key] = value;
-                }
+        [syncKeysBox, syncMemBox, syncCostBox].forEach(box => {
+            box.addEventListener('change', () => {
+                GM_setValue(K_SYNC_OPTS, readSyncOpts());
+                resetExportButton();
             });
-
-            /* 채팅방별 장기기억도 함께 옮긴다(다른 기기에서도 이어서 쓰도록). */
-            if (typeof GM_listValues === 'function') {
-                try {
-                    (GM_listValues() || []).filter(isMemoryKey).forEach(key => {
-                        const value = GM_getValue(key, null);
-                        if (value) data[key] = value;
-                    });
-                } catch (_) {}
-            }
-
-            const code =
-                'CSE1:' +
-                b64encUtf8(JSON.stringify({
-                    version: 1,
-                    app: 'crack-se',
-                    data
-                }));
-
-            syncBox.value = code;
-
-            copyToClipboard(code)
-                .then(() => {
-                    setInfo(
-                        syncStatus,
-                        '동기화 코드를 만들고 복사했어요 📋',
-                        false
-                    );
-                })
-                .catch(() => {
-                    setInfo(
-                        syncStatus,
-                        '코드를 만들었어요. 위 칸을 직접 복사해 주세요.',
-                        false
-                    );
-                });
         });
 
-        $('#se-import').addEventListener('click', () => {
-            let raw = syncBox.value.trim();
+        async function makeSyncCode() {
+            saveSlots();
+            saveKeys();
+            const opts = readSyncOpts();
+            GM_setValue(K_SYNC_OPTS, opts);
+            return buildExportCode(opts);
+        }
 
-            if (!raw) {
-                setInfo(syncStatus, '가져올 코드를 붙여넣어 주세요.', true);
+        function describeCode(result) {
+            return result.code.length.toLocaleString('ko-KR') + '자' +
+                (result.code.startsWith('CSE2:') ? ' · 압축됨' : '') +
+                (result.rooms ? ' · 장기기억 ' + result.rooms + '개 방 포함' : '');
+        }
+
+        exportButton.addEventListener('click', async () => {
+            /* 휴대폰이 첫 복사를 막았을 때: 이미 만든 코드를 바로(같은 터치 안에서) 복사한다. */
+            if (readyCode) {
+                const code = readyCode;
+                copyToClipboard(code)
+                    .then(() => {
+                        resetExportButton();
+                        setInfo(
+                            syncStatus,
+                            '📋 복사했어요! (' + code.length.toLocaleString('ko-KR') + '자)\n' +
+                                '다른 기기에서 📥 가져오기를 누르면 돼요.',
+                            false
+                        );
+                    })
+                    .catch(() => {
+                        resetExportButton();
+                        syncBox.value = code;
+                        setInfo(
+                            syncStatus,
+                            '자동 복사가 계속 막혀요 😅 칸에 코드를 넣어 뒀어요.\n' +
+                                '칸을 길게 눌러 전체 선택 → 복사해 주세요. 아니면 💾 파일로 저장도 돼요.',
+                            true
+                        );
+                    });
                 return;
             }
 
-            raw = raw
-                .replace(/^```(?:txt|json|js)?/i, '')
-                .replace(/```$/i, '')
-                .trim();
+            if (syncBusy) return;
+            syncBusy = true;
+            setInfo(syncStatus, '코드 만드는 중… 🗜️', false);
 
             try {
-                let parsed;
+                const result = await makeSyncCode();
 
-                if (raw.startsWith('CSE1:')) {
-                    parsed = JSON.parse(
-                        b64decUtf8(raw.slice(5).replace(/\s+/g, ''))
+                try {
+                    await copyToClipboard(result.code);
+                    setInfo(
+                        syncStatus,
+                        '📋 복사했어요! (' + describeCode(result) + ')\n' +
+                            '다른 기기에서 아래 칸에 붙여넣고 📥 가져오기를 누르세요.',
+                        false
                     );
-                } else {
-                    parsed = JSON.parse(raw);
+                } catch (_) {
+                    readyCode = result.code;
+                    exportButton.textContent = '📋 한 번 더 눌러 복사';
+                    setInfo(
+                        syncStatus,
+                        '코드는 만들었는데 휴대폰이 자동 복사를 막았어요 😅\n' +
+                            '📋 버튼을 한 번 더 누르면 복사돼요. (' + describeCode(result) + ')',
+                        false
+                    );
                 }
+            } catch (error) {
+                setInfo(syncStatus, '코드를 못 만들었어요: ' + (error && error.message || error), true);
+            } finally {
+                syncBusy = false;
+            }
+        });
 
-                if (!parsed || !parsed.data) {
-                    throw new Error('설정 데이터 없음');
-                }
+        $('#se-export-file').addEventListener('click', async () => {
+            if (syncBusy) return;
+            syncBusy = true;
+            setInfo(syncStatus, '파일 만드는 중… 💾', false);
 
-                let count = 0;
-
-                syncKeys.forEach(key => {
-                    if (
-                        Object.prototype.hasOwnProperty.call(
-                            parsed.data,
-                            key
-                        )
-                    ) {
-                        GM_setValue(key, parsed.data[key]);
-                        count++;
-                    }
-                });
-
-                Object.keys(parsed.data).filter(isMemoryKey).forEach(key => {
-                    GM_setValue(key, sanitizeMemory(parsed.data[key]));
-                    count++;
-                });
-
+            try {
+                const result = await makeSyncCode();
+                const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+                downloadTextFile('crack-se-settings-' + stamp + '.txt', result.code);
                 setInfo(
                     syncStatus,
-                    count +
-                        '개 설정을 가져왔어요. 잠시 후 새로고침할게요…',
+                    '💾 파일로 저장했어요 (' + describeCode(result) + ')\n' +
+                        '다른 기기로 파일을 보낸 뒤 📂 파일 불러오기로 열면 돼요.',
                     false
                 );
-
-                setTimeout(() => location.reload(), 700);
             } catch (error) {
+                setInfo(syncStatus, '파일을 못 만들었어요: ' + (error && error.message || error), true);
+            } finally {
+                syncBusy = false;
+            }
+        });
+
+        async function runImport(raw, sourceLabel) {
+            if (syncBusy) return;
+            syncBusy = true;
+            setInfo(syncStatus, '코드 읽는 중… 📥', false);
+
+            try {
+                const parsed = await decodeSyncCode(raw);
+
+                /* 아직 저장 대기 중인 칸 내용이 가져온 설정을 덮어쓰지 않게 취소한다. */
+                cancelSlotSave();
+
+                const result = applySyncData(parsed);
                 setInfo(
                     syncStatus,
-                    '코드를 읽지 못했어요. 전체 코드를 다시 붙여넣어 주세요.',
+                    (sourceLabel ? sourceLabel + ' ' : '') +
+                        '설정 ' + result.settingsCount + '개' +
+                        (result.rooms ? ' · 장기기억 ' + result.rooms + '개 방' : '') +
+                        '을 가져왔어요 ✅\n잠시 후 새로고침할게요…',
+                    false
+                );
+                setTimeout(() => location.reload(), 900);
+            } catch (error) {
+                syncBusy = false;
+                setInfo(
+                    syncStatus,
+                    '코드를 읽지 못했어요 😢 코드 전체가 다 붙여넣어졌는지 확인해 주세요.' +
+                        (error && error.message ? '\n(' + error.message + ')' : ''),
                     true
                 );
+            }
+        }
+
+        $('#se-import').addEventListener('click', async () => {
+            let raw = syncBox.value.trim();
+            let label = '';
+
+            /* 칸이 비어 있으면 클립보드에서 바로 읽어 본다(긴 코드를 칸에 붙여넣을 필요 없음). */
+            if (!raw && navigator.clipboard && navigator.clipboard.readText) {
+                try {
+                    raw = String(await navigator.clipboard.readText() || '').trim();
+                    label = '클립보드에서';
+                } catch (_) {}
+            }
+
+            if (!raw) {
+                setInfo(
+                    syncStatus,
+                    '가져올 코드를 칸에 붙여넣어 주세요. (클립보드 읽기는 브라우저가 막았어요)',
+                    true
+                );
+                return;
+            }
+
+            runImport(raw, label);
+        });
+
+        importInput.addEventListener('change', async () => {
+            const file = importInput.files && importInput.files[0];
+            if (!file) return;
+
+            try {
+                const text = await readFileText(file);
+                runImport(text, '파일에서');
+            } catch (error) {
+                setInfo(syncStatus, error && error.message || '파일을 읽지 못했어요.', true);
+            } finally {
+                importInput.value = '';
             }
         });
 
@@ -5201,9 +5791,7 @@
 
         function memoryChipText(mem) {
             const open = mem.todos.filter(item => !item.done).length;
-            const empty =
-                !mem.relationships.length && !mem.userState.length &&
-                !mem.todos.length && !mem.events.length;
+            const empty = isMemoryEmpty(mem);
 
             if (!memoryApplyOn()) {
                 return '⏸️ 장기기억 적용 꺼짐' +
@@ -5320,7 +5908,14 @@
             if (!memoryBusy) setChip(memoryChipText(mem));
         }
 
-        refreshMemoryUI = renderMemory;
+        /* 설정 화면이 닫혀 있으면 상단 칩만 바꾸고, 기억 목록은 열 때 그린다. */
+        refreshMemoryUI = () => {
+            if (settings.classList.contains('show')) {
+                renderMemory();
+            } else if (!memoryBusy) {
+                setChip(memoryChipText(getMemory()));
+            }
+        };
 
         function closeMemoryEditor() {
             memEditor.style.display = 'none';
@@ -5334,6 +5929,7 @@
             }
 
             saveKeys();
+            saveSlots();
             if (modelSelect.value) GM_setValue(K_MODEL, modelSelect.value);
             closeMemoryEditor();
 
@@ -5347,7 +5943,7 @@
                 setChip(text, 'busy');
                 setInfo(memStatus, text, false);
             }).then(result => {
-                renderMemory();
+                refreshMemoryUI();
                 if (result && result.cost) refreshCost(result.cost);
                 return result;
             }).catch(error => {
@@ -5480,7 +6076,7 @@
             setInfo(memStatus, '이 채팅방 기억을 지웠어요 🗑️', false);
         });
 
-        renderMemory();
+        refreshMemoryUI();
 
         /* 문장 생성 */
         function renderResult(text) {
@@ -5685,20 +6281,38 @@
         );
 
         /* 모바일 화면 변화 복구
-         * 스크롤 중 주소창이 접히면 resize/scroll 이벤트가 연달아 오므로
-         * 한 프레임에 한 번만 처리한다. 키보드가 열린 동안에는 건드리지 않는다. */
-        let repairQueued = false;
-        const repair = () => {
-            if (repairQueued) return;
-            repairQueued = true;
+         * 스크롤하면 주소창이 접혔다 펴지며 resize가 연달아 온다.
+         * 멈춘 뒤 한 번만 처리하고, 화면 크기가 그대로면 아예 건너뛴다.
+         * 키보드가 열린 동안에는 건드리지 않는다. */
+        let repairTimer = null;
+        let lastRepairWidth = 0;
+        let lastRepairHeight = 0;
 
-            requestAnimationFrame(() => {
-                repairQueued = false;
-                if (isSoftKeyboardOpen()) return;
+        const repair = force => {
+            if (repairTimer) clearTimeout(repairTimer);
 
-                clampElementToViewport(fab, null, false);
-                clampElementToViewport(panel, null, true);
-            });
+            repairTimer = setTimeout(() => {
+                repairTimer = null;
+
+                requestAnimationFrame(() => {
+                    if (isSoftKeyboardOpen()) return;
+
+                    const viewport = getViewport();
+                    const same =
+                        Math.abs(viewport.width - lastRepairWidth) < 2 &&
+                        Math.abs(viewport.height - lastRepairHeight) < 2;
+
+                    if (same && force !== true) return;
+
+                    lastRepairWidth = viewport.width;
+                    lastRepairHeight = viewport.height;
+
+                    clampElementToViewport(fab, null, false);
+                    if (panel.style.display !== 'none') {
+                        clampElementToViewport(panel, null, true);
+                    }
+                });
+            }, 150);
         };
 
         window.addEventListener('resize', repair, { passive: true });
@@ -5709,18 +6323,17 @@
                         ? window.visualViewport.height
                         : window.innerHeight;
 
-                    repair();
+                    repair(true);
                 }
             }, 350);
         }, { passive: true });
 
         if (window.visualViewport) {
             window.visualViewport.addEventListener('resize', repair, { passive: true });
-            window.visualViewport.addEventListener('scroll', repair, { passive: true });
         }
 
-        [0, 100, 400, 1000, 2500].forEach(delay => {
-            setTimeout(repair, delay);
+        [0, 600, 2500].forEach(delay => {
+            setTimeout(() => repair(true), delay);
         });
     }
 
@@ -5733,21 +6346,16 @@
         cleanupLegacyStorage();
         injectStyle();
         buildUI();
-        watchStoryBootstrap();
-
-        [100, 500, 1200, 2500, 5000].forEach(delay => {
-            setTimeout(collectStoryBootstrap, delay);
-        });
+        scheduleStoryBootstrap(2500);
 
         routeTimer = setInterval(() => {
             if (location.href !== lastUrl) {
                 lastUrl = location.href;
                 lastCtxSaveSig = '';
-                setTimeout(watchStoryBootstrap, 300);
+                scheduleStoryBootstrap(1500);
                 setTimeout(() => {
                     if (typeof refreshMemoryUI === 'function') refreshMemoryUI();
                 }, 400);
-                setTimeout(collectStoryBootstrap, 1200);
                 setTimeout(() => {
                     const panel = document.getElementById(PANEL_ID);
                     const fab = document.getElementById(FAB_ID);
@@ -5755,7 +6363,9 @@
                     if (isSoftKeyboardOpen()) return;
 
                     clampElementToViewport(fab, null, false);
-                    clampElementToViewport(panel, null, true);
+                    if (panel && panel.style.display !== 'none') {
+                        clampElementToViewport(panel, null, true);
+                    }
                 }, 500);
             }
         }, 1600);
