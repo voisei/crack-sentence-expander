@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 문장 부풀리기 (Gemini) · 풀기능 모바일 수정판
 // @namespace    https://crack.wrtn.ai
-// @version      6.18.0
+// @version      6.20.0
 // @author       me
 // @description  크랙 서버에서 최신 턴부터 거꾸로 정확히 불러오고, 채팅방별 장기기억(관계 변화·내 상태·할 일·있었던 일)을 자동 정리해 문장 부풀리기에 반영하는 경량판. Gemini 무료 키를 먼저 쓰고 한도를 다 쓰면 유료 키로 전환.
 // @match        https://crack.wrtn.ai/*
@@ -22,6 +22,18 @@
     'use strict';
 
     /*
+     * v6.20.0
+     * - 👥 조연 대사 버튼: 전지적일 때 🗣️ 상대 대사 옆에 나타난다. 켜면 메인 상대 캐릭터가 아닌
+     *   조연·NPC(점원, 동료, 가족, 행인 등)의 짧은 대사(1~3마디)까지 함께 쓴다.
+     *   두 버튼은 따로 켜고 끌 수 있다. 조연이 줄거리를 바꾸는 결정·새 정보를 내놓는 것은 막는다.
+     *
+     * v6.19.0
+     * - 👁️ 전지적 시점을 더 전지적으로: 서술자가 상대 캐릭터의 반응(2~3문장)과
+     *   속마음까지 짧게 서술할 수 있다. (기록에 드러난 성격·감정선에 근거해서만)
+     * - 🗣️ 상대 대사 버튼: 전지적을 고르면 나타난다. 켜면 상대 캐릭터의 짧은 대사(1~3마디)까지
+     *   함께 쓴다. 꺼 두면 예전처럼 상대 대사는 쓰지 않는다.
+     *   켜도 상대의 큰 결정(수락·거절·고백·떠남 등)은 대신 정하지 않는다.
+     *
      * v6.18.0
      * - 👁️ 전지적 작가 시점 추가 (1인칭 · 3인칭 · 전지적)
      *   · 서술자가 장면 전체를 내려다보며 분위기·공간을 묘사하고,
@@ -98,6 +110,8 @@
     const K_NAME = 'se_name';
     const K_POV = 'se_pov';
     const K_LENGTH = 'se_length';
+    const K_OMNI_TALK = 'se_omni_talk';          /* 전지적 시점에서 상대 대사까지 쓸지 */
+    const K_OMNI_NPC = 'se_omni_npc';            /* 전지적 시점에서 조연·NPC 대사까지 쓸지 */
 
     const K_POS = 'se_panel_pos';
     const K_FABPOS = 'se_fab_pos2';
@@ -162,7 +176,7 @@
      * 모델 목록은 다시 불러오면 되므로 빼서 코드를 짧게 한다. */
     const SYNC_BASE_KEYS = [
         K_MODEL, K_PERSONAS, K_PERSONA_HINT, K_STYLES,
-        K_NAME, K_POV, K_LENGTH, K_CTX_N,
+        K_NAME, K_POV, K_OMNI_TALK, K_OMNI_NPC, K_LENGTH, K_CTX_N,
         K_COST_ON, K_COST_USDKRW,
         K_MEM_AUTO, K_MEM_EVERY, K_MEM_USE
     ];
@@ -2464,7 +2478,20 @@
     function buildPrompt(dialogue, action, context, latestSnapshot, memoryBlock) {
         const pov = GM_getValue(K_POV, 'first');
         const omni = pov === 'omni';
+        const omniTalk = omni && GM_getValue(K_OMNI_TALK, false) === true;
+        const omniNpc = omni && GM_getValue(K_OMNI_NPC, false) === true;
         const name = String(GM_getValue(K_NAME, '') || '').trim();
+
+        /* 전지적 시점 첫머리 규칙: 켜 둔 대사 버튼에 따라 달라진다. */
+        const omniHeadRule =
+            '전지적 서술자로서 상대 캐릭터와 주변 인물의 반응·속마음은 [시점] 규칙 범위 안에서 쓸 수 있다. ' +
+            (omniTalk && omniNpc
+                ? '상대 캐릭터와 조연·NPC의 짧은 대사도 쓸 수 있다. 다만 누구의 것이든 큰 결정이나 장면의 결말은 대신 정하지 않는다.'
+                : omniTalk
+                    ? '상대 캐릭터의 짧은 대사도 쓸 수 있다. 조연·NPC의 대사는 쓰지 않는다. 다만 상대의 큰 결정이나 장면의 결말은 대신 정하지 않는다.'
+                    : omniNpc
+                        ? '조연·NPC의 짧은 대사도 쓸 수 있다. 다만 메인 상대 캐릭터의 대사, 결정, 다음 행동은 절대 쓰지 않는다.'
+                        : '다만 상대 캐릭터와 조연·NPC의 대사, 결정, 다음 행동은 절대 쓰지 않는다.');
         const length = GM_getValue(K_LENGTH, 'medium');
         const persona = getActivePersona();
         const style = getActiveStyle();
@@ -2474,7 +2501,7 @@
             '직전 상대 캐릭터 출력에 이어지는 유저 캐릭터의 현재 반응을 작성한다.',
             '이미 진행 중인 행동을 시작 전으로 되감지 않는다.',
             omni
-                ? '상대 캐릭터의 대사, 결정, 다음 행동은 절대 쓰지 않는다. 겉으로 드러나는 작은 반응과 분위기만 [시점] 규칙 범위 안에서 살짝 그릴 수 있다.'
+                ? omniHeadRule
                 : '상대 캐릭터의 다음 대사, 행동, 속마음, 감정, 반응을 새로 쓰지 않는다.',
             '새 사건과 설정을 입력 범위 밖으로 크게 만들지 않는다.'
         ];
@@ -2584,7 +2611,7 @@
             lines.push('- 과거 상태와 현재 장면이 충돌하면 현재 장면의 상태가 사실이다.');
             lines.push('- [유저]와 [상대 캐릭터]의 역할을 절대 뒤바꾸지 않는다.');
             lines.push(omni
-                ? '- 상대 캐릭터의 다음 행동·대답·결정을 대신 진행하지 않는다. 지금 이 순간 겉으로 비치는 미세한 반응까지만 허용한다.'
+                ? '- 상대 캐릭터와 조연·NPC의 반응·대사는 [시점] 규칙에서 허용한 범위까지만 쓴다. 누구의 것이든 큰 결정이나 장면의 결말은 대신 진행하지 않는다.'
                 : '- 상대 캐릭터의 다음 행동이나 반응을 대신 진행하지 않는다.');
             lines.push('- 완성문에는 직전 상대 캐릭터 메시지의 구체적인 상황·행동·감정·질문 중 최소 하나가 자연스럽게 드러나야 한다. 어느 장면에도 붙일 수 있는 일반적인 답변만 쓰지 않는다.');
             lines.push('- 맥락을 요약하거나 그대로 재진술하지 않는다.');
@@ -2600,15 +2627,39 @@
                     ? '- 유저 캐릭터를 "' + name + '" 또는 자연스러운 3인칭 표현으로 지칭한다. 나/내가로 쓰지 않는다.'
                     : '- 유저 캐릭터를 그/그녀 등 자연스러운 3인칭 표현으로 지칭한다. 나/내가로 쓰지 않는다.'
             );
-            lines.push('- 서술의 중심은 유저 캐릭터다. 분량의 7할 이상은 유저 캐릭터의 말·행동·내면에 쓴다.');
+            lines.push('- 서술자는 장면 속 모든 인물의 겉과 속을 아는 위치에서 쓴다. 한 사람의 눈에 갇히지 않고 인물 사이를 자연스럽게 오간다.');
+            lines.push('- 서술의 중심은 유저 캐릭터다. 분량의 6할 이상은 유저 캐릭터의 말·행동·내면에 쓴다.');
             lines.push('- [허용] 공간, 빛, 소리, 공기, 거리감 같은 장면 분위기를 서술자의 눈으로 묘사한다.');
-            lines.push('- [허용] 장면 속 다른 인물이 겉으로 드러내는 아주 작은 반응을 1~2문장까지 그린다. 예: 시선이 잠깐 머무는 곳, 멈칫하는 숨, 손끝의 힘, 굳은 어깨.');
-            lines.push('- [허용] 상대의 속마음은 단정하지 않고 "~듯했다", "~처럼 보였다", "그 눈빛이 무엇을 뜻하는지는 알 수 없었다" 수준의 짐작으로만 쓴다.');
-            lines.push('- [허용] 서술자만 아는 복선·암시·아이러니를 짧게 한 줄 정도 넣을 수 있다. 단, 기록에 없는 사실을 확정하지 않는다.');
-            lines.push('- [금지] 상대 캐릭터의 대사(따옴표 발화, 혼잣말, 속삭임 포함)를 쓰지 않는다.');
-            lines.push('- [금지] 상대 캐릭터의 대답, 결정, 선택, 다음 행동을 진행하지 않는다. 상대가 무엇을 할지는 상대 캐릭터의 몫으로 남긴다.');
-            lines.push('- [금지] 새 인물 등장, 큰 사건, 장면 전환, 시간 건너뛰기.');
-            lines.push('- 마지막 문단은 상대 캐릭터가 반응할 여지를 남긴 채 끝낸다.');
+            lines.push('- [허용] 유저 캐릭터의 말과 행동이 상대 캐릭터에게 닿는 순간의 반응을 2~3문장까지 그린다. 표정, 시선, 몸짓, 숨, 자세의 변화 등.');
+            lines.push('- [허용] 상대 캐릭터의 속마음·감정을 서술자의 목소리로 짧게 드러낼 수 있다. 단, 직전 출력과 대화 기록에 드러난 성격·감정선에 근거해야 하며 새 비밀이나 새 설정을 지어내지 않는다.');
+            lines.push('- [허용] 두 사람이 서로 모르는 엇갈림, 복선, 아이러니를 서술자만 아는 시선으로 한두 줄 넣을 수 있다. 단, 기록에 없는 사실을 확정하지 않는다.');
+
+            if (omniTalk) {
+                lines.push('- [허용] 상대 캐릭터의 대사를 1~3마디까지 쓴다. 각 대사는 짧게, 방금 유저 캐릭터의 말·행동에 대한 즉각적인 반응 범위 안에서만 쓴다.');
+                lines.push('- 상대 캐릭터의 대사는 대화 기록에 나온 그 인물의 말투·호칭·성격을 그대로 따른다. 큰따옴표로 감싸고, 누가 한 말인지 바로 앞이나 뒤의 지문으로 분명히 알 수 있게 한다.');
+                lines.push('- 유저 캐릭터의 대사와 상대 캐릭터의 대사가 헷갈리지 않게 한다. [이번 유저 대사]는 반드시 유저 캐릭터의 입에서 나와야 한다.');
+                lines.push('- [금지] 상대 캐릭터의 긴 독백, 설명조 대사, 대사만 줄줄이 이어지는 주고받기.');
+                lines.push('- [금지] 상대 캐릭터가 수락·거절·고백·약속·떠남 같은 큰 결정을 확정하는 것. 그런 결정은 상대 캐릭터의 다음 차례로 남긴다.');
+            } else {
+                lines.push('- [금지] 상대 캐릭터의 대사(따옴표 발화, 혼잣말, 속삭임 포함)를 쓰지 않는다.');
+                lines.push('- [금지] 상대 캐릭터의 대답, 결정, 선택, 다음 행동을 진행하지 않는다. 상대가 무엇을 할지는 상대 캐릭터의 몫으로 남긴다.');
+            }
+
+            lines.push('- [인물 구분] 메인 상대 캐릭터는 대화 기록에서 유저 캐릭터와 주로 상대하는 중심 인물이다. 조연·NPC는 그 밖의 주변 인물(점원, 동료, 부하, 가족, 친구, 행인 등)이다.');
+
+            if (omniNpc) {
+                lines.push('- [허용] 조연·NPC의 대사를 장면 전체에서 1~3마디까지 쓴다. 각 대사는 짧게, 지금 벌어지는 일에 대한 자연스러운 반응·끼어들기·수군거림·안내 정도로만 쓴다.');
+                lines.push('- 조연·NPC는 대화 기록이나 직전 장면에 이미 나왔거나, 그 장소에 당연히 있을 법한 인물만 쓴다. 기록에 나온 인물은 그 말투·호칭·유저 캐릭터와의 관계를 그대로 따른다.');
+                lines.push('- 조연·NPC의 대사도 큰따옴표로 감싸고, 누가 한 말인지 바로 앞이나 뒤의 지문으로 분명히 알 수 있게 한다. 메인 상대 캐릭터의 대사와 섞이지 않게 한다.');
+                lines.push('- [금지] 조연·NPC가 줄거리를 바꾸는 결정, 새 비밀·새 정보 폭로, 새 사건을 일으키는 것. 조연은 장면에 생기를 더하는 역할에 머문다.');
+                lines.push('- [금지] 이름과 설정을 가진 새 주요 인물을 지어내는 것. 이름 없는 단역(점원, 행인 등)은 장소에 자연스러울 때만 쓴다.');
+                lines.push('- [금지] 큰 사건, 장면 전환, 시간 건너뛰기.');
+            } else {
+                lines.push('- [금지] 조연·NPC의 대사를 쓰지 않는다. 주변 인물은 겉으로 보이는 반응과 분위기로만 그린다.');
+                lines.push('- [금지] 새 인물 등장, 큰 사건, 장면 전환, 시간 건너뛰기.');
+            }
+
+            lines.push('- 마지막 문단은 상대 캐릭터가 이어서 반응할 여지를 남긴 채 끝낸다.');
         } else if (pov === 'third') {
             lines.push('- 3인칭 시점으로 쓴다.');
             lines.push(
@@ -3674,6 +3725,38 @@
             color: #fff;
         }
 
+        /* 전지적 시점일 때만 보이는 "상대 대사 · 조연 대사" 켜고 끄기 버튼 */
+        #se-omni-row {
+            display: none;
+            gap: 6px;
+            margin-top: -3px;
+        }
+
+        #se-omni-row.show {
+            display: flex;
+        }
+
+        #se-omni-row button {
+            flex: 1;
+            min-width: 0;
+            min-height: 36px;
+            padding: 6px 4px;
+            border: 1px dashed #5a6180;
+            border-radius: 9px;
+            background: transparent;
+            color: #9da2b6;
+            font-size: 11.5px;
+            font-weight: 750;
+            cursor: pointer;
+        }
+
+        #se-omni-row button.on {
+            border-style: solid;
+            border-color: #c8a6ff;
+            background: rgba(200,166,255,.14);
+            color: #efe6ff;
+        }
+
         #se-go,
         #se-insert,
         #se-save {
@@ -4242,7 +4325,7 @@
         panel.id = PANEL_ID;
         panel.innerHTML = `
             <div id="se-head">
-                <span id="se-title">✨ 문장 부풀리기 · v6.18.0</span>
+                <span id="se-title">✨ 문장 부풀리기 · v6.20.0</span>
                 <button id="se-gear" type="button" title="설정">⚙️</button>
                 <button id="se-close" type="button" title="닫기">✕</button>
             </div>
@@ -4266,6 +4349,11 @@
                     <button type="button" data-value="first">1인칭</button>
                     <button type="button" data-value="third">3인칭</button>
                     <button type="button" data-value="omni">전지적</button>
+                </div>
+
+                <div id="se-omni-row">
+                    <button id="se-omni-talk" type="button">🗣️ 상대 대사 · 꺼짐</button>
+                    <button id="se-omni-npc" type="button">👥 조연 대사 · 꺼짐</button>
                 </div>
 
                 <div class="se-tabs" id="se-length">
@@ -5143,7 +5231,7 @@
             }
         }
 
-        function setTab(containerSelector, storageKey, fallback) {
+        function setTab(containerSelector, storageKey, fallback, onChange) {
             const container = $(containerSelector);
             const current = GM_getValue(storageKey, fallback);
 
@@ -5160,9 +5248,48 @@
 
                     button.classList.add('active');
                     GM_setValue(storageKey, button.dataset.value);
+                    if (typeof onChange === 'function') onChange(button.dataset.value);
                 });
             });
         }
+
+        /* 🗣️ 상대 대사 · 👥 조연 대사 버튼: 전지적 시점을 골랐을 때만 보인다. */
+        const omniRow = $('#se-omni-row');
+        const OMNI_TOGGLES = [
+            {
+                button: $('#se-omni-talk'),
+                key: K_OMNI_TALK,
+                label: '🗣️ 상대 대사',
+                onText: '🗣️ 상대 캐릭터의 짧은 대사까지 같이 쓸게요.',
+                offText: '🤐 상대 캐릭터의 대사는 쓰지 않을게요.'
+            },
+            {
+                button: $('#se-omni-npc'),
+                key: K_OMNI_NPC,
+                label: '👥 조연 대사',
+                onText: '👥 조연·NPC의 짧은 대사까지 같이 쓸게요.',
+                offText: '🤐 조연·NPC의 대사는 쓰지 않을게요.'
+            }
+        ];
+
+        function refreshOmniTalk() {
+            omniRow.classList.toggle('show', GM_getValue(K_POV, 'first') === 'omni');
+
+            OMNI_TOGGLES.forEach(item => {
+                const on = GM_getValue(item.key, false) === true;
+                item.button.classList.toggle('on', on);
+                item.button.textContent = item.label + (on ? ' · 켜짐' : ' · 꺼짐');
+            });
+        }
+
+        OMNI_TOGGLES.forEach(item => {
+            item.button.addEventListener('click', () => {
+                const next = GM_getValue(item.key, false) !== true;
+                GM_setValue(item.key, next);
+                refreshOmniTalk();
+                flash(next ? item.onText : item.offText);
+            });
+        });
 
         /* 초기 값 */
         keyInput.value = GM_getValue(K_APIKEY, '');
@@ -5185,7 +5312,8 @@
                 : DEFAULT_MODELS
         );
 
-        setTab('#se-pov', K_POV, 'first');
+        setTab('#se-pov', K_POV, 'first', refreshOmniTalk);
+        refreshOmniTalk();
         setTab('#se-length', K_LENGTH, 'medium');
         refreshCost();
 
