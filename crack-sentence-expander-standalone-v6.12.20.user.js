@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 문장 부풀리기 (Gemini) · 풀기능 모바일 수정판
 // @namespace    https://crack.wrtn.ai
-// @version      6.17.0
+// @version      6.18.0
 // @author       me
 // @description  크랙 서버에서 최신 턴부터 거꾸로 정확히 불러오고, 채팅방별 장기기억(관계 변화·내 상태·할 일·있었던 일)을 자동 정리해 문장 부풀리기에 반영하는 경량판. Gemini 무료 키를 먼저 쓰고 한도를 다 쓰면 유료 키로 전환.
 // @match        https://crack.wrtn.ai/*
@@ -22,6 +22,13 @@
     'use strict';
 
     /*
+     * v6.18.0
+     * - 👁️ 전지적 작가 시점 추가 (1인칭 · 3인칭 · 전지적)
+     *   · 서술자가 장면 전체를 내려다보며 분위기·공간을 묘사하고,
+     *     상대 캐릭터의 겉으로 드러나는 작은 반응(시선·숨·손끝 등)을 1~2문장까지 그릴 수 있다.
+     *   · 상대 속마음은 "~듯했다" 수준의 짐작만, 복선·암시는 짧게 한 줄까지.
+     *   · 상대 캐릭터의 대사·대답·결정·다음 행동은 여전히 쓰지 않는다(탈취 금지).
+     *
      * v6.17.0
      * - ➕➖ 페르소나·문체 칸을 원하는 만큼 늘리고 뺄 수 있다(각 최대 10칸).
      *   칸에 쓰는 내용은 손을 멈추면 자동 저장된다. 꺼 둔 칸은 흐리게 보인다.
@@ -589,7 +596,7 @@
         if (!line || line.length < 2 || line.length > 12000) return true;
 
         const exact = new Set([
-            '문장 부풀리기', '대사', '행동', '1인칭', '3인칭',
+            '문장 부풀리기', '대사', '행동', '1인칭', '3인칭', '전지적',
             '세줄', '짧게', '중간', '길게', '문학적으로 늘리기',
             '채팅창에 바로 넣기', '복사', '다시 뽑기', '설정',
             '저장', '닫기', '확인', '취소', '삭제', '수정', '뒤로',
@@ -2456,6 +2463,7 @@
 
     function buildPrompt(dialogue, action, context, latestSnapshot, memoryBlock) {
         const pov = GM_getValue(K_POV, 'first');
+        const omni = pov === 'omni';
         const name = String(GM_getValue(K_NAME, '') || '').trim();
         const length = GM_getValue(K_LENGTH, 'medium');
         const persona = getActivePersona();
@@ -2465,7 +2473,9 @@
             '너는 롤플레이 캐릭터 채팅에서 유저 캐릭터의 이번 대사와 행동을 문학적으로 확장하는 글쓰기 보조다.',
             '직전 상대 캐릭터 출력에 이어지는 유저 캐릭터의 현재 반응을 작성한다.',
             '이미 진행 중인 행동을 시작 전으로 되감지 않는다.',
-            '상대 캐릭터의 다음 대사, 행동, 속마음, 감정, 반응을 새로 쓰지 않는다.',
+            omni
+                ? '상대 캐릭터의 대사, 결정, 다음 행동은 절대 쓰지 않는다. 겉으로 드러나는 작은 반응과 분위기만 [시점] 규칙 범위 안에서 살짝 그릴 수 있다.'
+                : '상대 캐릭터의 다음 대사, 행동, 속마음, 감정, 반응을 새로 쓰지 않는다.',
             '새 사건과 설정을 입력 범위 밖으로 크게 만들지 않는다.'
         ];
 
@@ -2573,7 +2583,9 @@
             lines.push('- 입력 문장을 그대로 반복하거나 단순히 수식어만 붙이지 말고, 직전 장면에 직접 반응하도록 재구성한다.');
             lines.push('- 과거 상태와 현재 장면이 충돌하면 현재 장면의 상태가 사실이다.');
             lines.push('- [유저]와 [상대 캐릭터]의 역할을 절대 뒤바꾸지 않는다.');
-            lines.push('- 상대 캐릭터의 다음 행동이나 반응을 대신 진행하지 않는다.');
+            lines.push(omni
+                ? '- 상대 캐릭터의 다음 행동·대답·결정을 대신 진행하지 않는다. 지금 이 순간 겉으로 비치는 미세한 반응까지만 허용한다.'
+                : '- 상대 캐릭터의 다음 행동이나 반응을 대신 진행하지 않는다.');
             lines.push('- 완성문에는 직전 상대 캐릭터 메시지의 구체적인 상황·행동·감정·질문 중 최소 하나가 자연스럽게 드러나야 한다. 어느 장면에도 붙일 수 있는 일반적인 답변만 쓰지 않는다.');
             lines.push('- 맥락을 요약하거나 그대로 재진술하지 않는다.');
         }
@@ -2581,7 +2593,23 @@
         lines.push('');
         lines.push('[시점]');
 
-        if (pov === 'third') {
+        if (omni) {
+            lines.push('- 3인칭 전지적 작가 시점으로 쓴다. 서술자는 장면 전체를 내려다보는 위치에 있다.');
+            lines.push(
+                name
+                    ? '- 유저 캐릭터를 "' + name + '" 또는 자연스러운 3인칭 표현으로 지칭한다. 나/내가로 쓰지 않는다.'
+                    : '- 유저 캐릭터를 그/그녀 등 자연스러운 3인칭 표현으로 지칭한다. 나/내가로 쓰지 않는다.'
+            );
+            lines.push('- 서술의 중심은 유저 캐릭터다. 분량의 7할 이상은 유저 캐릭터의 말·행동·내면에 쓴다.');
+            lines.push('- [허용] 공간, 빛, 소리, 공기, 거리감 같은 장면 분위기를 서술자의 눈으로 묘사한다.');
+            lines.push('- [허용] 장면 속 다른 인물이 겉으로 드러내는 아주 작은 반응을 1~2문장까지 그린다. 예: 시선이 잠깐 머무는 곳, 멈칫하는 숨, 손끝의 힘, 굳은 어깨.');
+            lines.push('- [허용] 상대의 속마음은 단정하지 않고 "~듯했다", "~처럼 보였다", "그 눈빛이 무엇을 뜻하는지는 알 수 없었다" 수준의 짐작으로만 쓴다.');
+            lines.push('- [허용] 서술자만 아는 복선·암시·아이러니를 짧게 한 줄 정도 넣을 수 있다. 단, 기록에 없는 사실을 확정하지 않는다.');
+            lines.push('- [금지] 상대 캐릭터의 대사(따옴표 발화, 혼잣말, 속삭임 포함)를 쓰지 않는다.');
+            lines.push('- [금지] 상대 캐릭터의 대답, 결정, 선택, 다음 행동을 진행하지 않는다. 상대가 무엇을 할지는 상대 캐릭터의 몫으로 남긴다.');
+            lines.push('- [금지] 새 인물 등장, 큰 사건, 장면 전환, 시간 건너뛰기.');
+            lines.push('- 마지막 문단은 상대 캐릭터가 반응할 여지를 남긴 채 끝낸다.');
+        } else if (pov === 'third') {
             lines.push('- 3인칭 시점으로 쓴다.');
             lines.push(
                 name
@@ -4214,7 +4242,7 @@
         panel.id = PANEL_ID;
         panel.innerHTML = `
             <div id="se-head">
-                <span id="se-title">✨ 문장 부풀리기 · v6.17.0</span>
+                <span id="se-title">✨ 문장 부풀리기 · v6.18.0</span>
                 <button id="se-gear" type="button" title="설정">⚙️</button>
                 <button id="se-close" type="button" title="닫기">✕</button>
             </div>
@@ -4237,6 +4265,7 @@
                 <div class="se-tabs" id="se-pov">
                     <button type="button" data-value="first">1인칭</button>
                     <button type="button" data-value="third">3인칭</button>
+                    <button type="button" data-value="omni">전지적</button>
                 </div>
 
                 <div class="se-tabs" id="se-length">
@@ -4408,7 +4437,7 @@
                 <details class="se-section">
                     <summary>🤖 API / 모델 / 기본 설정</summary>
                     <div class="se-section-body">
-                        <div class="se-label">캐릭터 이름 (3인칭용)</div>
+                        <div class="se-label">캐릭터 이름 (3인칭·전지적용)</div>
                         <input id="se-name" type="text" placeholder="예: 서지훈">
 
                         <div class="se-label">🆓 무료 키 · 먼저 사용 (결제를 연결하지 않은 프로젝트의 키)</div>
