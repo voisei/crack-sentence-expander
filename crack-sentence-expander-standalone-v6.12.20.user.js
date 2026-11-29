@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 문장 부풀리기 (Gemini) · 풀기능 모바일 수정판
 // @namespace    https://crack.wrtn.ai
-// @version      6.21.0
+// @version      6.22.0
 // @author       me
 // @description  크랙 서버에서 최신 턴부터 거꾸로 정확히 불러오고, 채팅방별 장기기억(관계 변화·내 상태·할 일·있었던 일)을 자동 정리해 문장 부풀리기에 반영하는 경량판. Gemini 무료 키를 먼저 쓰고 한도를 다 쓰면 유료 키로 전환.
 // @match        https://crack.wrtn.ai/*
@@ -22,6 +22,12 @@
     'use strict';
 
     /*
+     * v6.22.0
+     * - ✏️ 수정 버튼: 나온 결과를 직접 고칠 수 있다. 누르면 결과가 글 쓰는 칸으로 바뀌고,
+     *   고친 내용은 바로 반영된다(채팅창에 넣기·복사·나눠 보내기 모두 고친 글 그대로).
+     * - 🔄 다시 뽑기 피드백: 다시 뽑기를 누르면 "왜 다시 뽑는지" 적는 칸이 열린다.
+     *   적은 이유와 이전 결과를 함께 보내 그 점을 고쳐서 다시 쓴다. 비워 두면 예전처럼 그냥 다시 뽑는다.
+     *
      * v6.21.0
      * - ✂️ 긴 글 나눠 보내기: 부풀린 글이 한 번에 보낼 수 있는 글자 수(기본 2000자)를 넘으면
      *   문단 단위로 고르게 나눠 2~3번에 걸쳐 차례로 보낸다.
@@ -2745,6 +2751,29 @@
         };
     }
 
+    /* 🔄 다시 뽑기 피드백: 왜 다시 뽑는지와 이전 결과를 요청 끝에 붙인다. */
+    function buildRerollNote(previous, feedback) {
+        const prev = String(previous || '').trim();
+        const why = String(feedback || '').trim().slice(0, 1000);
+
+        return [
+            '[다시 쓰기 요청]',
+            '유저가 아래 [이전 결과]가 마음에 들지 않아 다시 뽑는다.',
+            '',
+            '[이전 결과]',
+            prev ? (prev.length > 6000 ? prev.slice(0, 6000) + '…' : prev) : '(없음)',
+            '',
+            '[유저 피드백 — 왜 다시 뽑는지]',
+            why,
+            '',
+            '위 피드백을 가장 먼저 반영해서 같은 [이번 유저 대사]·[이번 유저 행동]을 처음부터 새로 써.',
+            '- 피드백이 지적한 문제는 반드시 고친다. 피드백이 문제 삼지 않은 부분은 살려도 되지만, 이전 결과의 문장을 그대로 베끼지는 않는다.',
+            '- 피드백이 분량·말투·분위기·내용을 지정하면 길이 설정이나 문체 규칙보다 피드백을 우선한다.',
+            '- 지문은 *별표*, 대사는 큰따옴표라는 출력 형식과 [시점] 규칙은 그대로 지킨다.',
+            '- 피드백에 대한 대답이나 설명 없이 완성된 본문만 출력한다.'
+        ].join('\n');
+    }
+
     function collectStoryDetail() {
         const texts = [];
         const seen = new Set();
@@ -4411,6 +4440,44 @@
             display: none;
         }
 
+        /* 버튼 3개(복사 · 수정 · 다시 뽑기)를 같은 너비로 한 줄에 */
+        #se-result-buttons.show {
+            display: flex;
+        }
+
+        /* ✏️ 결과 직접 수정 칸 */
+        #${PANEL_ID} textarea#se-output-edit {
+            display: none;
+            min-height: 120px !important;
+            max-height: 38vh !important;
+            padding: 10px;
+            line-height: 1.65;
+            border-color: #c8a6ff;
+        }
+
+        #${PANEL_ID} textarea#se-output-edit.show {
+            display: block;
+        }
+
+        /* 🔄 다시 뽑기 피드백 칸 */
+        #se-reroll-box {
+            display: none;
+            flex-direction: column;
+            gap: 7px;
+            padding: 8px;
+            border: 1px dashed #5a6180;
+            border-radius: 10px;
+            background: rgba(108,123,255,.06);
+        }
+
+        #se-reroll-box.show {
+            display: flex;
+        }
+
+        #${PANEL_ID} textarea#se-reroll-feedback {
+            min-height: 58px;
+        }
+
         .se-btn-row {
             display: flex;
             flex-wrap: wrap;
@@ -4902,7 +4969,7 @@
         panel.id = PANEL_ID;
         panel.innerHTML = `
             <div id="se-head">
-                <span id="se-title">✨ 문장 부풀리기 · v6.21.0</span>
+                <span id="se-title">✨ 문장 부풀리기 · v6.22.0</span>
                 <button id="se-gear" type="button" title="설정">⚙️</button>
                 <button id="se-close" type="button" title="닫기">✕</button>
             </div>
@@ -4943,11 +5010,25 @@
                 <button id="se-go" type="button">✨ 문학적으로 늘리기</button>
                 <div id="se-status"></div>
                 <div id="se-output"></div>
+                <textarea id="se-output-edit" placeholder="결과를 직접 고쳐 보세요"></textarea>
                 <button id="se-insert" type="button">💬 채팅창에 바로 넣기</button>
 
                 <div class="se-btn-row" id="se-result-buttons">
                     <button id="se-copy" type="button">📋 복사</button>
+                    <button id="se-edit" type="button">✏️ 수정</button>
                     <button id="se-retry" type="button">🔄 다시 뽑기</button>
+                </div>
+
+                <div id="se-reroll-box">
+                    <div class="se-label">🔄 왜 다시 뽑나요? 적어 주면 그 점을 고쳐서 다시 써요. (비워 두면 그냥 다시 뽑아요)</div>
+                    <textarea
+                        id="se-reroll-feedback"
+                        placeholder="예: 너무 길어요 / 말투가 딱딱해요 / 더 담담하게 / 상대 행동은 쓰지 마"
+                    ></textarea>
+                    <div class="se-btn-row">
+                        <button id="se-reroll-go" type="button">🔄 이대로 다시 뽑기</button>
+                        <button id="se-reroll-cancel" type="button">취소</button>
+                    </div>
                 </div>
             </div>
 
@@ -5444,6 +5525,10 @@
         const resultButtons = $('#se-result-buttons');
         const status = $('#se-status');
         const goButton = $('#se-go');
+        const outputEdit = $('#se-output-edit');
+        const editButton = $('#se-edit');
+        const rerollBox = $('#se-reroll-box');
+        const rerollFeedback = $('#se-reroll-feedback');
 
         const keyInput = $('#se-key');
         const freeKeyInput = $('#se-key-free');
@@ -5474,6 +5559,8 @@
         let statusTimer = null;
         let splitJob = null;        /* 나눠 보내는 중이면 { cancelled } */
         let splitPending = null;    /* 멈춘 뒤 이어 보낼 것 { parts, next } */
+        let editing = false;        /* ✏️ 결과를 직접 고치는 중인지 */
+        let editRefreshTimer = null;
 
         /* 패널에서 누르는 키가 크랙 페이지의 단축키 처리로 새지 않게 한다.
          * (글자를 칠 때마다 페이지 쪽 처리까지 돌아가는 것을 막아 입력이 가벼워진다.) */
@@ -6963,6 +7050,7 @@
 
         /* 문장 생성 */
         function renderResult(text) {
+            if (editing) setEditing(false);
             lastResult = text;
             splitPending = null;
             output.textContent = text;
@@ -6983,7 +7071,8 @@
 
         let runBusy = false;
 
-        async function run() {
+        /* reroll: 🔄 다시 뽑기에서 이유를 적었을 때만 { feedback, previous } */
+        async function run(reroll) {
             const d = dialogue.value;
             const a = action.value;
 
@@ -7003,6 +7092,10 @@
             saveSlots();
 
             goButton.disabled = true;
+            if (editing) setEditing(false);
+            rerollBox.classList.remove('show');
+            /* 새로 늘릴 때는 지난 피드백을 비운다. 다시 뽑기끼리는 남겨 둬서 이어 고칠 수 있다. */
+            if (!reroll) rerollFeedback.value = '';
             output.classList.remove('show');
             insertButton.classList.remove('show');
             resultButtons.classList.remove('show');
@@ -7031,6 +7124,11 @@
             const sceneFocus = extractSceneFocus(latestSnapshot.text);
             const prompt = buildPrompt(d, a, context, latestSnapshot, memoryBlock);
 
+            /* 다시 뽑는 이유를 적었으면 이전 결과와 함께 요청 끝에 붙인다. */
+            if (reroll && reroll.feedback) {
+                prompt.user += '\n\n' + buildRerollNote(reroll.previous, reroll.feedback);
+            }
+
             /* 막힘 판정용 지문: 입력한 대사·행동을 뺀 나머지(대화·기억·설정)만으로 만든다.
              * 같은 대화·기억으로 막힌 뒤 입력만 바꿔 다시 눌러도 한 번 물어보게 하기 위해서다. */
             const probe = buildPrompt('', '', context, latestSnapshot, memoryBlock);
@@ -7042,12 +7140,14 @@
                 goButton.disabled = false;
             };
 
-            flash('늘리는 중… ✍️');
+            flash(reroll && reroll.feedback
+                ? '피드백을 반영해서 다시 쓰는 중… ✍️'
+                : '늘리는 중… ✍️');
 
             requestGemini(
                 prompt.system,
                 prompt.user,
-                '문장 부풀리기',
+                reroll && reroll.feedback ? '문장 부풀리기 · 피드백 다시 뽑기' : '문장 부풀리기',
                 (text, costInfo) => {
                     const formattedText = normalizeRoleplayItalics(text);
 
@@ -7108,8 +7208,111 @@
             );
         }
 
-        goButton.addEventListener('click', run);
-        $('#se-retry').addEventListener('click', run);
+        goButton.addEventListener('click', () => run());
+
+        /* =========================
+         * ✏️ 결과 직접 수정
+         * 고치는 대로 lastResult에 반영되므로 따로 저장을 누를 필요가 없다.
+         * ========================= */
+        function setEditing(on) {
+            editing = !!on;
+
+            if (editing) {
+                outputEdit.value = lastResult;
+                output.classList.remove('show');
+                outputEdit.classList.add('show');
+
+                /* 내용 길이에 맞춰 칸 높이를 잡는다(화면의 38%까지). */
+                outputEdit.style.height = 'auto';
+                outputEdit.style.height = Math.min(
+                    outputEdit.scrollHeight + 2,
+                    Math.round(getViewport().height * 0.38)
+                ) + 'px';
+
+                editButton.textContent = '✅ 수정 끝';
+            } else {
+                if (editRefreshTimer) {
+                    clearTimeout(editRefreshTimer);
+                    editRefreshTimer = null;
+                    refreshInsertButton();
+                }
+
+                outputEdit.classList.remove('show');
+                output.textContent = lastResult;
+                output.classList.toggle('show', resultButtons.classList.contains('show'));
+                editButton.textContent = '✏️ 수정';
+            }
+
+            requestAnimationFrame(() => {
+                if (!isSoftKeyboardOpen()) clampElementToViewport(panel, null, true);
+            });
+        }
+
+        outputEdit.addEventListener('input', () => {
+            if (outputEdit.value === lastResult) return;
+
+            lastResult = outputEdit.value;
+            /* 글이 바뀌었으니 멈춰 둔 나눠 보내기는 처음부터 다시 계산한다. */
+            splitPending = null;
+
+            /* 글자마다 조각 수를 다시 세지 않고, 손을 멈추면 한 번만 센다. */
+            if (editRefreshTimer) clearTimeout(editRefreshTimer);
+            editRefreshTimer = setTimeout(() => {
+                editRefreshTimer = null;
+                refreshInsertButton();
+            }, 400);
+        });
+
+        editButton.addEventListener('click', () => {
+            if (splitJob) {
+                flash('✂️ 나눠 보내는 중에는 수정할 수 없어요. 먼저 ⏹ 멈추기를 눌러 주세요.', true);
+                return;
+            }
+            if (!editing && !lastResult) return;
+
+            setEditing(!editing);
+            flash(editing
+                ? '✏️ 결과를 직접 고쳐 보세요. 고친 그대로 채팅창에 들어가요.'
+                : '✅ 고친 내용을 반영했어요.');
+        });
+
+        /* =========================
+         * 🔄 다시 뽑기 + 피드백
+         * ========================= */
+        function showRerollBox(show) {
+            rerollBox.classList.toggle('show', !!show);
+
+            requestAnimationFrame(() => {
+                if (show && rerollBox.scrollIntoView) {
+                    rerollBox.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+                }
+                if (!isSoftKeyboardOpen()) clampElementToViewport(panel, null, true);
+            });
+        }
+
+        function runReroll() {
+            const feedback = rerollFeedback.value.trim();
+            /* 직접 고친 글이 있으면 그 글이 "이전 결과"로 들어간다. */
+            run(feedback ? { feedback, previous: lastResult } : null);
+        }
+
+        $('#se-retry').addEventListener('click', () => {
+            if (splitJob) {
+                flash('✂️ 나눠 보내는 중이에요. 먼저 ⏹ 멈추기를 눌러 주세요.', true);
+                return;
+            }
+            showRerollBox(!rerollBox.classList.contains('show'));
+        });
+
+        $('#se-reroll-go').addEventListener('click', runReroll);
+        $('#se-reroll-cancel').addEventListener('click', () => showRerollBox(false));
+
+        rerollFeedback.addEventListener('keydown', event => {
+            if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+                event.preventDefault();
+                runReroll();
+            }
+        });
 
         [dialogue, action].forEach(ta => {
             ta.addEventListener('keydown', event => {
@@ -7138,6 +7341,9 @@
                 holdStatus('⏹ 멈추는 중…');
                 return;
             }
+
+            /* 고치던 중이면 고친 글 그대로 보낸다. */
+            if (editing) setEditing(false);
 
             /* 멈췄던 나눠 보내기를 이어서 한다. */
             if (splitPending) {
