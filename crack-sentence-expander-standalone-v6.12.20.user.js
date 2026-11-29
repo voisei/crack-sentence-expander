@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 문장 부풀리기 (Gemini) · 풀기능 모바일 수정판
 // @namespace    https://crack.wrtn.ai
-// @version      6.20.0
+// @version      6.21.0
 // @author       me
 // @description  크랙 서버에서 최신 턴부터 거꾸로 정확히 불러오고, 채팅방별 장기기억(관계 변화·내 상태·할 일·있었던 일)을 자동 정리해 문장 부풀리기에 반영하는 경량판. Gemini 무료 키를 먼저 쓰고 한도를 다 쓰면 유료 키로 전환.
 // @match        https://crack.wrtn.ai/*
@@ -22,6 +22,16 @@
     'use strict';
 
     /*
+     * v6.21.0
+     * - ✂️ 긴 글 나눠 보내기: 부풀린 글이 한 번에 보낼 수 있는 글자 수(기본 2000자)를 넘으면
+     *   문단 단위로 고르게 나눠 2~3번에 걸쳐 차례로 보낸다.
+     *   · 💬 버튼이 "✂️ N번에 나눠 보내기"로 바뀐다. 누르면 첫 조각을 보내고,
+     *     상대 답장이 끝난 것을 확인한 뒤 다음 조각을 알아서 보낸다.
+     *   · 보내는 동안 창은 접히고 ✨ 버튼에 1/3, 2/3… 진행 상황이 뜬다. 다시 누르면 ⏹ 멈출 수 있다.
+     *   · 전송 버튼을 못 찾거나 답장 확인이 안 되면 멈추고, "남은 조각 이어 보내기"로 이어 갈 수 있다.
+     *   · 대사·지문 문단은 쪼개지 않는다. 한 문단이 통째로 한도를 넘을 때만 문장 단위로 자른다.
+     *   · ⚙️ 설정 → ✂️ 긴 글 나눠 보내기에서 끄거나 글자 수를 바꿀 수 있다.
+     *
      * v6.20.0
      * - 👥 조연 대사 버튼: 전지적일 때 🗣️ 상대 대사 옆에 나타난다. 켜면 메인 상대 캐릭터가 아닌
      *   조연·NPC(점원, 동료, 가족, 행인 등)의 짧은 대사(1~3마디)까지 함께 쓴다.
@@ -135,6 +145,21 @@
 
     const K_SYNC_OPTS = 'se_sync_opts_v1';       /* 내보내기 체크(키·기억·비용) */
 
+    /* ✂️ 긴 글 나눠 보내기 */
+    const K_SPLIT_ON = 'se_split_on';
+    const K_SPLIT_MAX = 'se_split_max';
+    const SPLIT_DEFAULT_MAX = 2000;              /* 한 번에 보낼 수 있는 글자 수 */
+    const SPLIT_LIMIT_MIN = 200;
+    const SPLIT_LIMIT_MAX = 20000;
+    const SPLIT_POLL_MS = 700;                   /* 답장이 끝났는지 살피는 간격 */
+    const SPLIT_QUIET_MS = 3500;                 /* 화면 글자가 이만큼 안 변하면 답장이 멈춘 것으로 본다 */
+    const SPLIT_API_POLL_MS = 2500;
+    const SPLIT_DOM_MIN_WAIT_MS = 6000;
+    const SPLIT_REPLY_TIMEOUT_MS = 5 * 60 * 1000;
+    const SPLIT_SEND_CONFIRM_MS = 8000;          /* 전송 뒤 입력창이 비워지길 기다리는 시간 */
+    const SPLIT_FIRST_BUTTON_WAIT_MS = 6000;
+    const SPLIT_BUTTON_WAIT_MS = 30000;
+
     const PANEL_ID = 'se-panel';
     const FAB_ID = 'se-fab';
     const EDGE = 12;
@@ -178,7 +203,8 @@
         K_MODEL, K_PERSONAS, K_PERSONA_HINT, K_STYLES,
         K_NAME, K_POV, K_OMNI_TALK, K_OMNI_NPC, K_LENGTH, K_CTX_N,
         K_COST_ON, K_COST_USDKRW,
-        K_MEM_AUTO, K_MEM_EVERY, K_MEM_USE
+        K_MEM_AUTO, K_MEM_EVERY, K_MEM_USE,
+        K_SPLIT_ON, K_SPLIT_MAX
     ];
     const SYNC_SECRET_KEYS = [K_APIKEY, K_APIKEY_FREE];
     const SYNC_COST_KEYS = [
@@ -3537,10 +3563,11 @@
         return candidates[0] || null;
     }
 
-    function insertIntoChat(text) {
+    /* 채팅 입력창에 글을 넣고 그 입력창을 돌려준다(못 찾으면 null). */
+    function fillChatInput(text) {
         const el = findChatInput();
 
-        if (!el) return false;
+        if (!el) return null;
 
         if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
             const prototype =
@@ -3578,7 +3605,557 @@
             el.blur();
         } catch (_) {}
 
-        return true;
+        return el;
+    }
+
+    function insertIntoChat(text) {
+        return !!fillChatInput(text);
+    }
+
+    /* =========================
+     * 긴 글 나눠 보내기
+     * - 부풀린 글이 한 번에 보낼 수 있는 글자 수를 넘으면 문단 단위로 나눈다.
+     * - 조각을 하나 보내고, 상대 답장이 끝난 것을 확인한 뒤 다음 조각을 보낸다.
+     * ========================= */
+    function splitSendOn() {
+        return GM_getValue(K_SPLIT_ON, true) !== false;
+    }
+
+    function getSplitLimit() {
+        const saved = clamp(
+            parseInt(GM_getValue(K_SPLIT_MAX, SPLIT_DEFAULT_MAX), 10) || SPLIT_DEFAULT_MAX,
+            SPLIT_LIMIT_MIN,
+            SPLIT_LIMIT_MAX
+        );
+
+        /* 크랙 입력창에 글자 수 제한이 걸려 있으면 그보다 길게 자르지 않는다. */
+        const input = findChatInput();
+        const native = input ? parseInt(input.maxLength, 10) : 0;
+
+        return native >= SPLIT_LIMIT_MIN ? Math.min(saved, native) : saved;
+    }
+
+    function cutByLength(text, limit) {
+        const out = [];
+        let rest = String(text || '');
+
+        while (rest.length > limit) {
+            let at = limit;
+            const code = rest.charCodeAt(at - 1);
+            /* 이모지 한가운데를 자르지 않는다. */
+            if (code >= 0xD800 && code <= 0xDBFF) at--;
+            out.push(rest.slice(0, at));
+            rest = rest.slice(at);
+        }
+
+        if (rest) out.push(rest);
+        return out;
+    }
+
+    /* 한 문단이 통째로 한도를 넘을 때만 쓴다: 문장 단위로, 그래도 길면 글자 수로 자른다.
+     * *지문*이었으면 잘린 조각마다 별표를 다시 붙인다. */
+    function splitLongParagraph(paragraph, limit) {
+        const wrapped =
+            paragraph.length > 2 &&
+            paragraph.startsWith('*') &&
+            paragraph.endsWith('*');
+        const inner = wrapped ? paragraph.slice(1, -1) : paragraph;
+        const room = wrapped ? limit - 2 : limit;
+        const sentences =
+            inner.match(/[^.!?…。]*[.!?…。]+["”’」』)]*\s*|[^.!?…。]+$/g) || [inner];
+
+        const pieces = [];
+        let current = '';
+
+        for (const sentence of sentences) {
+            const chunks = sentence.length > room ? cutByLength(sentence, room) : [sentence];
+
+            for (const chunk of chunks) {
+                if (current && (current + chunk).trimEnd().length > room) {
+                    pieces.push(current.trim());
+                    current = '';
+                }
+                current += chunk;
+            }
+        }
+
+        if (current.trim()) pieces.push(current.trim());
+
+        return pieces
+            .filter(Boolean)
+            .map(piece => wrapped ? '*' + piece + '*' : piece);
+    }
+
+    /* 문단들을 앞에서부터 cap 글자 안에 들어가는 만큼씩 묶는다. */
+    function packParagraphs(units, cap) {
+        const parts = [];
+        let current = [];
+        let size = 0;
+
+        for (const unit of units) {
+            if (current.length && size + 2 + unit.length > cap) {
+                parts.push(current.join('\n\n'));
+                current = [];
+                size = 0;
+            }
+
+            size += (current.length ? 2 : 0) + unit.length;
+            current.push(unit);
+        }
+
+        if (current.length) parts.push(current.join('\n\n'));
+        return parts;
+    }
+
+    /* 글을 limit 글자 이하의 조각들로 나눈다.
+     * 조각 수는 최소로 하고, 그 안에서 조각 길이를 최대한 고르게 맞춘다
+     * (2100자를 2000 + 100이 아니라 1050 + 1050쯤으로). */
+    function splitForChat(text, limit) {
+        const source = String(text || '').trim();
+        if (!source) return [];
+        if (source.length <= limit) return [source];
+
+        const units = [];
+        source
+            .split(/\n\s*\n+/)
+            .map(item => item.trim())
+            .filter(Boolean)
+            .forEach(paragraph => {
+                if (paragraph.length <= limit) units.push(paragraph);
+                else units.push(...splitLongParagraph(paragraph, limit));
+            });
+
+        const count = packParagraphs(units, limit).length;
+        if (count < 2) return packParagraphs(units, limit);
+
+        const total = units.reduce((sum, unit) => sum + unit.length, 0) +
+            2 * (units.length - 1);
+        let low = Math.max(
+            Math.ceil(total / count),
+            ...units.map(unit => unit.length)
+        );
+        let high = limit;
+
+        while (low < high) {
+            const mid = Math.floor((low + high) / 2);
+            if (packParagraphs(units, mid).length <= count) high = mid;
+            else low = mid + 1;
+        }
+
+        return packParagraphs(units, low);
+    }
+
+    function readChatInputText(el) {
+        if (!el) return '';
+
+        return el.tagName === 'TEXTAREA' || el.tagName === 'INPUT'
+            ? String(el.value || '')
+            : String(el.textContent || '');
+    }
+
+    const SEND_WORDS = /보내|전송|send|submit/i;
+    const NOT_SEND_WORDS = /stop|중지|중단|멈춤|멈추|취소|cancel|첨부|attach|upload|업로드|이미지|image|사진|photo|파일|file|mic|음성|voice|추가|plus|설정|setting|menu|메뉴|더보기|more|닫기|close|추천|suggest|자동/i;
+
+    function buttonLabelText(button) {
+        return [
+            button.getAttribute('aria-label'),
+            button.getAttribute('title'),
+            button.getAttribute('data-testid'),
+            button.getAttribute('name'),
+            button.textContent
+        ]
+            .filter(Boolean)
+            .join(' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .toLowerCase();
+    }
+
+    /* 버튼의 "생김새"(이름 + 아이콘 모양). 전송 버튼이 답장 생성 중에는
+     * 중지 버튼으로 바뀌는데, 그걸 전송 버튼으로 착각해 누르지 않기 위해 쓴다. */
+    function buttonShapeSig(button) {
+        const shapes = Array.from(button.querySelectorAll('path, use, img'))
+            .map(node =>
+                node.getAttribute('d') ||
+                node.getAttribute('href') ||
+                node.getAttribute('xlink:href') ||
+                node.getAttribute('src') ||
+                ''
+            )
+            .join('|');
+
+        return hashContextId(buttonLabelText(button) + '#' + shapes);
+    }
+
+    function isButtonDisabled(button) {
+        return !!button.disabled || button.getAttribute('aria-disabled') === 'true';
+    }
+
+    /* 입력창 주변에서 전송 버튼을 찾는다.
+     * 이름에 "전송/보내기/send"가 있으면 그것을, 없으면 입력창 오른쪽에 붙은 버튼을 고른다. */
+    function findSendButton(input) {
+        if (!input) return null;
+
+        const panel = document.getElementById(PANEL_ID);
+        const fab = document.getElementById(FAB_ID);
+        const inputRect = input.getBoundingClientRect();
+        const viewport = getViewport();
+        let node = input.parentElement;
+
+        for (let depth = 0; node && node !== document.body && depth < 7; depth++) {
+            /* 화면 절반을 넘는 큰 묶음까지 올라갔으면 입력 영역을 벗어난 것이다. */
+            if (depth > 1 && node.getBoundingClientRect().height > viewport.height * 0.5) break;
+
+            let best = null;
+            let bestScore = 0;
+
+            for (const button of node.querySelectorAll('button, [role="button"], input[type="submit"]')) {
+                if (button === fab || (panel && panel.contains(button))) continue;
+                if (!isVisible(button)) continue;
+
+                const label = buttonLabelText(button);
+                const named = SEND_WORDS.test(label);
+                if (!named && NOT_SEND_WORDS.test(label)) continue;
+
+                const rect = button.getBoundingClientRect();
+                const centerX = rect.left + rect.width / 2;
+                const rightSide = centerX > inputRect.left + inputRect.width * 0.6;
+                const submit = String(button.getAttribute('type') || '').toLowerCase() === 'submit';
+                if (!named && !submit && !rightSide) continue;
+
+                const score =
+                    1 +
+                    (named ? 100 : 0) +
+                    (submit ? 40 : 0) +
+                    (rightSide ? 10 : 0) +
+                    (centerX / Math.max(1, viewport.width)) * 5;
+
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = button;
+                }
+            }
+
+            if (best) return best;
+            node = node.parentElement;
+        }
+
+        return null;
+    }
+
+    /* 전송 버튼을 못 찾았을 때의 예비 방법: 폼 제출 또는 Enter 키. */
+    function submitByKeyboard(input) {
+        const form = input.form;
+
+        if (form && typeof form.requestSubmit === 'function') {
+            try {
+                form.requestSubmit();
+                return;
+            } catch (_) {}
+        }
+
+        const init = {
+            key: 'Enter',
+            code: 'Enter',
+            keyCode: 13,
+            which: 13,
+            bubbles: true,
+            cancelable: true
+        };
+
+        ['keydown', 'keypress', 'keyup'].forEach(type => {
+            try {
+                input.dispatchEvent(new KeyboardEvent(type, init));
+            } catch (_) {}
+        });
+    }
+
+    function topLevelChatGroups() {
+        const panel = document.getElementById(PANEL_ID);
+
+        return Array.from(document.querySelectorAll('[data-message-group-id]')).filter(group => {
+            if (panel && panel.contains(group)) return false;
+            const parent = group.parentElement;
+            return !(parent && parent.closest && parent.closest('[data-message-group-id]'));
+        });
+    }
+
+    function chatGroupIds() {
+        return new Set(
+            topLevelChatGroups().map(group => group.getAttribute('data-message-group-id') || '')
+        );
+    }
+
+    /* 조각을 보내기 전에는 없던 메시지 묶음(= 방금 보낸 내 메시지 + 상대 답장)만 읽는다. */
+    function readNewChatGroups(knownIds) {
+        let count = 0;
+        let size = 0;
+        let empty = 0;
+
+        for (const group of topLevelChatGroups()) {
+            if (knownIds.has(group.getAttribute('data-message-group-id') || '')) continue;
+
+            const length = getRawNodeText(group).replace(/\s+/g, '').length;
+            count++;
+            size += length;
+            if (!length) empty++;
+        }
+
+        return { count, size, empty };
+    }
+
+    let newestApiLimit = 10;
+
+    /* 크랙 서버의 가장 최신 메시지 하나(누가 썼는지, 길이)만 확인한다. */
+    async function fetchNewestCrackMessage() {
+        const load = limit => crackApiGet('/messages?limit=' + limit);
+        let response;
+
+        try {
+            response = await load(newestApiLimit);
+        } catch (error) {
+            if (newestApiLimit === 50) throw error;
+            /* 작은 limit을 안 받아 주면 원래 쓰던 값으로 바꾼다. */
+            newestApiLimit = 50;
+            response = await load(50);
+        }
+
+        const data = response && response.data;
+        const list = orderCrackMessages(
+            data && Array.isArray(data.messages) ? data.messages : []
+        ).filter(message => crackRole(message) !== 'system');
+
+        const newest = list[list.length - 1];
+        if (!newest) return null;
+
+        const content = String(newest.content || newest.text || newest.message || '');
+
+        return {
+            key: crackMessageId(newest) || hashContextId(content.slice(0, 200)),
+            role: crackRole(newest),
+            size: content.length
+        };
+    }
+
+    function waitMs(ms) {
+        return new Promise(resolve => setTimeout(resolve, ms));
+    }
+
+    function splitStop(message, nextIndex, extra) {
+        return Object.assign(new Error(message), { nextIndex }, extra || {});
+    }
+
+    /* 방금 보낸 조각에 대한 상대 답장이 끝날 때까지 기다린다.
+     * - 크랙 서버를 읽을 수 있으면: 서버의 최신 메시지가 "새 캐릭터 메시지"이고
+     *   두 번 연속 같은 길이이며, 화면 글자도 더 안 변할 때.
+     * - 서버를 못 읽으면: 화면에 새 메시지 묶음이 2개(내 메시지 + 답장) 이상 생기고
+     *   글자가 더 안 변할 때. */
+    async function waitForReplyDone(watch) {
+        const startedAt = Date.now();
+        const api = {
+            usable: !!watch.apiOk,
+            busy: false,
+            lastAt: 0,
+            fails: 0,
+            prevMark: '',
+            done: false
+        };
+        let lastSig = '';
+        let lastChangeAt = startedAt;
+
+        for (;;) {
+            watch.alive();
+
+            const now = Date.now();
+            if (now - startedAt > SPLIT_REPLY_TIMEOUT_MS) throw new Error('reply-timeout');
+
+            const dom = readNewChatGroups(watch.knownIds);
+            const sig = dom.count + ':' + dom.size;
+            if (sig !== lastSig) {
+                lastSig = sig;
+                lastChangeAt = now;
+            }
+            const quiet = now - lastChangeAt >= SPLIT_QUIET_MS;
+
+            if (api.usable && !api.busy && now - api.lastAt >= SPLIT_API_POLL_MS) {
+                api.busy = true;
+                api.lastAt = now;
+
+                fetchNewestCrackMessage()
+                    .then(newest => {
+                        api.fails = 0;
+                        const fresh =
+                            newest &&
+                            newest.role === 'assistant' &&
+                            newest.size > 0 &&
+                            newest.key !== watch.baselineKey;
+                        const mark = fresh ? newest.key + ':' + newest.size : '';
+                        api.done = !!mark && mark === api.prevMark;
+                        api.prevMark = mark;
+                    })
+                    .catch(() => {
+                        api.fails++;
+                        if (api.fails >= 3) api.usable = false;
+                    })
+                    .then(() => {
+                        api.busy = false;
+                    });
+            }
+
+            const done = api.usable
+                ? api.done && quiet
+                : dom.count >= 2 && !dom.empty && quiet &&
+                    now - startedAt >= SPLIT_DOM_MIN_WAIT_MS;
+
+            if (done) return;
+
+            await waitMs(SPLIT_POLL_MS);
+        }
+    }
+
+    async function waitForInputCleared(maxMs) {
+        const until = Date.now() + maxMs;
+
+        while (Date.now() < until) {
+            await waitMs(250);
+            const input = findChatInput();
+            if (!input || !readChatInputText(input).trim()) return true;
+        }
+
+        return false;
+    }
+
+    /* parts[startIndex]부터 차례로 보낸다.
+     * 멈추면 Error를 던지고, error.nextIndex가 "다음에 이어 보낼 조각 번호"다.
+     * onStep(index, 'send' | 'wait')로 진행 상황을 알린다. */
+    async function sendPartsToChat(parts, startIndex, job, onStep) {
+        const roomKey = getCurrentRoomKey();
+        const total = parts.length;
+        let sendSig = '';
+
+        const alive = nextIndex => {
+            if (job.cancelled) {
+                throw splitStop('cancelled', nextIndex, { cancelled: true });
+            }
+            if (getCurrentRoomKey() !== roomKey) {
+                throw splitStop('채팅방이 바뀌어서 나눠 보내기를 멈췄어요.', nextIndex);
+            }
+        };
+
+        /* 조각은 입력창에 들어갔는데 전송을 못 한 경우: 사용자가 직접 전송을 누르면 된다. */
+        const leftInInput = index => splitStop(
+            index === total - 1
+                ? '마지막 조각을 입력창에 넣어 뒀는데 전송 버튼을 못 눌렀어요.\n직접 전송을 눌러 주세요.'
+                : (index + 1) + '번째 조각을 입력창에 넣어 뒀는데 전송 버튼을 못 눌렀어요.\n' +
+                    '직접 전송을 누르고, 답장이 끝나면 아래 버튼으로 이어 보내 주세요.',
+            index + 1,
+            { filled: true }
+        );
+
+        for (let i = startIndex; i < total; i++) {
+            const part = parts[i];
+
+            alive(i);
+            if (typeof onStep === 'function') onStep(i, 'send');
+
+            let input = findChatInput();
+            if (!input) {
+                throw splitStop('채팅 입력창을 찾지 못했어요. 채팅방 안에서 다시 눌러 주세요.', i);
+            }
+
+            const leftover = readChatInputText(input).trim();
+            if (leftover && leftover !== part.trim()) {
+                throw splitStop(
+                    '입력창에 다른 글이 남아 있어서 멈췄어요.\n먼저 보내거나 지운 뒤 다시 눌러 주세요.',
+                    i
+                );
+            }
+
+            /* 보내기 전 상태를 기억해 둔다(답장이 왔는지 비교하는 기준). */
+            const knownIds = chatGroupIds();
+            let baselineKey = '';
+            let apiOk = false;
+
+            if (i < total - 1 && getCrackChatId() && getCrackToken()) {
+                try {
+                    const newest = await fetchNewestCrackMessage();
+                    baselineKey = newest ? newest.key : '';
+                    apiOk = true;
+                } catch (_) {}
+
+                alive(i);
+            }
+
+            if (!fillChatInput(part)) {
+                throw splitStop('채팅 입력창을 찾지 못했어요. 채팅방 안에서 다시 눌러 주세요.', i);
+            }
+
+            const filledAt = Date.now();
+            const pressUntil = filledAt +
+                (i > startIndex ? SPLIT_BUTTON_WAIT_MS : SPLIT_FIRST_BUTTON_WAIT_MS);
+            let sawButton = false;
+
+            await waitMs(350);
+
+            for (;;) {
+                /* 멈추기를 눌렀으면 아직 안 보낸 조각은 입력창에서 도로 뺀다. */
+                if (job.cancelled && getCurrentRoomKey() === roomKey) fillChatInput('');
+                alive(i);
+
+                input = findChatInput() || input;
+
+                if (!readChatInputText(input).trim()) {
+                    /* 페이지가 입력창을 비웠으면 다시 넣는다. */
+                    fillChatInput(part);
+                } else {
+                    const button = findSendButton(input);
+
+                    if (button) {
+                        sawButton = true;
+                        const sig = buttonShapeSig(button);
+
+                        /* 첫 조각 때 누른 전송 버튼과 생김새가 같을 때만 누른다(중지 버튼 오인 방지). */
+                        if (!isButtonDisabled(button) && (!sendSig || sig === sendSig)) {
+                            button.click();
+                            sendSig = sig;
+                            break;
+                        }
+                    } else if (!sawButton && Date.now() - filledAt >= 1500) {
+                        submitByKeyboard(input);
+                        break;
+                    }
+                }
+
+                if (Date.now() > pressUntil) throw leftInInput(i);
+                await waitMs(400);
+            }
+
+            /* 입력창이 비워졌으면 전송된 것이다. */
+            if (!(await waitForInputCleared(SPLIT_SEND_CONFIRM_MS))) throw leftInInput(i);
+
+            if (i === total - 1) break;
+
+            alive(i + 1);
+            if (typeof onStep === 'function') onStep(i, 'wait');
+
+            try {
+                await waitForReplyDone({
+                    knownIds,
+                    baselineKey,
+                    apiOk,
+                    alive: () => alive(i + 1)
+                });
+            } catch (error) {
+                if (error && Number.isFinite(error.nextIndex)) throw error;
+
+                throw splitStop(
+                    '상대 답장이 끝났는지 확인하지 못했어요.\n답장이 끝난 뒤 아래 버튼으로 이어 보내 주세요.',
+                    i + 1
+                );
+            }
+
+            await waitMs(500);
+        }
     }
 
     /* =========================
@@ -4325,7 +4902,7 @@
         panel.id = PANEL_ID;
         panel.innerHTML = `
             <div id="se-head">
-                <span id="se-title">✨ 문장 부풀리기 · v6.20.0</span>
+                <span id="se-title">✨ 문장 부풀리기 · v6.21.0</span>
                 <button id="se-gear" type="button" title="설정">⚙️</button>
                 <button id="se-close" type="button" title="닫기">✕</button>
             </div>
@@ -4438,6 +5015,27 @@
                         </div>
 
                         <div id="se-ctx-status"></div>
+                    </div>
+                </details>
+
+                <details class="se-section" id="se-split-section">
+                    <summary>✂️ 긴 글 나눠 보내기</summary>
+                    <div class="se-section-body">
+                        <div class="se-inline">
+                            <input id="se-split-on" type="checkbox">
+                            <span>한 번에</span>
+                            <input
+                                id="se-split-max"
+                                class="se-inline-number"
+                                type="number"
+                                min="200"
+                                max="20000"
+                                value="2000"
+                            >
+                            <span>자 넘으면 나눠 보내기</span>
+                        </div>
+
+                        <div class="se-label">부풀린 글이 이 글자 수를 넘으면 문단 단위로 고르게 나눠요. 버튼을 누르면 첫 조각을 보내고, 상대 답장이 끝난 뒤 다음 조각을 알아서 보내요. 조각마다 상대 답장이 한 번씩 와요.</div>
                     </div>
                 </details>
 
@@ -4874,6 +5472,8 @@
 
         let lastResult = '';
         let statusTimer = null;
+        let splitJob = null;        /* 나눠 보내는 중이면 { cancelled } */
+        let splitPending = null;    /* 멈춘 뒤 이어 보낼 것 { parts, next } */
 
         /* 패널에서 누르는 키가 크랙 페이지의 단축키 처리로 새지 않게 한다.
          * (글자를 칠 때마다 페이지 쪽 처리까지 돌아가는 것을 막아 입력이 가벼워진다.) */
@@ -5425,6 +6025,7 @@
                 K_MEM_EVERY,
                 clamp(parseInt($('#se-mem-every').value, 10) || 5, 1, 50)
             );
+            saveSplitSettings();
 
             if (modelSelect.value) {
                 GM_setValue(K_MODEL, modelSelect.value);
@@ -6235,13 +6836,140 @@
 
         refreshMemoryUI();
 
+        /* =========================
+         * 긴 글 나눠 보내기 UI
+         * ========================= */
+        const splitOnBox = $('#se-split-on');
+        const splitMaxInput = $('#se-split-max');
+
+        splitOnBox.checked = splitSendOn();
+        splitMaxInput.value = clamp(
+            parseInt(GM_getValue(K_SPLIT_MAX, SPLIT_DEFAULT_MAX), 10) || SPLIT_DEFAULT_MAX,
+            SPLIT_LIMIT_MIN,
+            SPLIT_LIMIT_MAX
+        );
+
+        function saveSplitSettings() {
+            const max = clamp(
+                parseInt(splitMaxInput.value, 10) || SPLIT_DEFAULT_MAX,
+                SPLIT_LIMIT_MIN,
+                SPLIT_LIMIT_MAX
+            );
+
+            splitMaxInput.value = max;
+            GM_setValue(K_SPLIT_ON, splitOnBox.checked);
+            GM_setValue(K_SPLIT_MAX, max);
+            refreshInsertButton();
+        }
+
+        splitOnBox.addEventListener('change', saveSplitSettings);
+        splitMaxInput.addEventListener('change', saveSplitSettings);
+
+        function planSplitParts(text) {
+            return splitSendOn() ? splitForChat(text, getSplitLimit()) : [text];
+        }
+
+        function refreshInsertButton() {
+            if (splitJob) {
+                insertButton.textContent = '⏹ 나눠 보내기 멈추기';
+                return;
+            }
+
+            if (splitPending) {
+                insertButton.textContent =
+                    '✂️ 남은 조각 이어 보내기 (' +
+                    (splitPending.next + 1) + '/' + splitPending.parts.length + ')';
+                return;
+            }
+
+            const parts = lastResult ? planSplitParts(lastResult) : [];
+
+            insertButton.textContent = parts.length > 1
+                ? '✂️ ' + parts.length + '번에 나눠 보내기 (' +
+                    lastResult.length.toLocaleString('ko-KR') + '자)'
+                : '💬 채팅창에 바로 넣기';
+        }
+
+        /* 나눠 보내는 동안에는 ✨ 버튼에 1/3 같은 진행 상황을 보여 준다. */
+        function setFabBadge(text) {
+            fab.textContent = text || '✨';
+            fab.style.fontSize = text ? '15px' : '';
+            fab.style.fontWeight = text ? '800' : '';
+        }
+
+        /* 진행 안내는 3초 뒤에 지워지지 않게 그대로 둔다. */
+        function holdStatus(message) {
+            if (statusTimer) {
+                clearTimeout(statusTimer);
+                statusTimer = null;
+            }
+            status.textContent = message || '';
+            status.classList.remove('err');
+        }
+
+        function startSplitSend(parts, startIndex) {
+            const job = { cancelled: false };
+            const total = parts.length;
+
+            splitJob = job;
+            splitPending = null;
+            refreshInsertButton();
+
+            /* 채팅이 보이게 창을 접고, 진행 상황은 ✨ 버튼에 표시한다. */
+            panel.style.display = 'none';
+            GM_setValue(K_OPEN, false);
+
+            sendPartsToChat(parts, startIndex, job, (index, phase) => {
+                const label = (index + 1) + '/' + total;
+
+                setFabBadge(label);
+                holdStatus(phase === 'wait'
+                    ? '✂️ ' + label + ' 보냈어요 · 상대 답장이 끝나길 기다리는 중…'
+                    : '✂️ ' + label + ' 보내는 중…');
+            }).then(() => {
+                splitJob = null;
+                setFabBadge('');
+                dialogue.value = '';
+                action.value = '';
+                refreshInsertButton();
+                flash('✂️ ' + total + '조각으로 나눠서 모두 보냈어요 ✅');
+            }).catch(error => {
+                splitJob = null;
+                setFabBadge('');
+
+                const next = error && Number.isFinite(error.nextIndex)
+                    ? error.nextIndex
+                    : startIndex;
+
+                splitPending = next < total ? { parts, next } : null;
+                refreshInsertButton();
+
+                /* 왜 멈췄는지 볼 수 있게 창을 다시 연다. */
+                panel.style.display = 'flex';
+                GM_setValue(K_OPEN, true);
+                requestAnimationFrame(() => {
+                    if (!isSoftKeyboardOpen()) clampElementToViewport(panel, K_POS, true);
+                });
+
+                if (error && error.cancelled) {
+                    flash(splitPending
+                        ? '⏹ 멈췄어요. 남은 조각은 아래 버튼으로 이어 보낼 수 있어요.'
+                        : '⏹ 멈췄어요.');
+                } else {
+                    flash('✂️ ' + (error && error.message || error), true);
+                }
+            });
+        }
+
         /* 문장 생성 */
         function renderResult(text) {
             lastResult = text;
+            splitPending = null;
             output.textContent = text;
             output.classList.add('show');
             insertButton.classList.add('show');
             resultButtons.classList.add('show');
+            refreshInsertButton();
 
             requestAnimationFrame(() => {
                 if (!isSoftKeyboardOpen()) {
@@ -6264,6 +6992,10 @@
                 return;
             }
             if (runBusy) return;
+            if (splitJob) {
+                flash('✂️ 나눠 보내는 중이에요. 먼저 ⏹ 멈추기를 눌러 주세요.', true);
+                return;
+            }
             runBusy = true;
 
             saveKeys();
@@ -6400,7 +7132,27 @@
         });
 
         insertButton.addEventListener('click', () => {
+            /* 나눠 보내는 중에 누르면 멈춘다. */
+            if (splitJob) {
+                splitJob.cancelled = true;
+                holdStatus('⏹ 멈추는 중…');
+                return;
+            }
+
+            /* 멈췄던 나눠 보내기를 이어서 한다. */
+            if (splitPending) {
+                startSplitSend(splitPending.parts, splitPending.next);
+                return;
+            }
+
             if (!lastResult) return;
+
+            /* 한 번에 보낼 수 있는 글자 수를 넘으면 나눠서 차례로 보낸다. */
+            const parts = planSplitParts(lastResult);
+            if (parts.length > 1) {
+                startSplitSend(parts, 0);
+                return;
+            }
 
             if (insertIntoChat(lastResult)) {
                 dialogue.value = '';
