@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 문장 부풀리기 (Gemini) · 풀기능 모바일 수정판
 // @namespace    https://crack.wrtn.ai
-// @version      6.24.0
+// @version      6.24.1
 // @author       me
 // @description  크랙 서버에서 최신 턴부터 거꾸로 정확히 불러오고, 채팅방별 장기기억(관계 변화·내 상태·할 일·있었던 일)을 자동 정리해 문장 부풀리기에 반영하는 경량판. Gemini 무료 키를 먼저 쓰고 한도를 다 쓰면 유료 키로 전환.
 // @match        https://crack.wrtn.ai/*
@@ -22,6 +22,13 @@
     'use strict';
 
     /*
+     * v6.24.1
+     * - 🎬 행동 칸을 크게: 기본 높이를 두 배쯤으로 키우고(대사 칸도 조금),
+     *   글이 길어지면 칸이 내용에 맞춰 자동으로 늘어난다(행동 화면의 40%, 대사 30%까지).
+     *   모바일에서 걸려 있던 105px 높이 상한을 두 칸에서는 풀었다.
+     * - ⚡ 자주 쓰는 말 버튼 줄이 두 줄로 넘어가 자리를 차지하던 것을 한 줄로 줄였다.
+     *   🧹 싹 지우기는 아이콘(🧹)만 남겼다.
+     *
      * v6.24.0
      * - 🧹 싹 지우기 버튼: 대사 · 행동 칸에 쓴 글을 한 번에 지운다.
      *   잘못 눌렀을 때를 위해 6초 동안 ↩️ 되돌리기로 바뀐다.
@@ -4315,6 +4322,18 @@
             border-left: 3px solid #c8a6ff !important;
         }
 
+        /* 대사 · 행동 칸은 넉넉하게. 글이 길어지면 스크립트가 높이를 더 늘린다.
+         * (모바일 공통 textarea 상한 105px를 이 두 칸에서는 풀어 준다.) */
+        #${PANEL_ID} textarea#se-dialogue {
+            min-height: 58px;
+            max-height: 30vh !important;
+        }
+
+        #${PANEL_ID} textarea#se-action {
+            min-height: 100px;
+            max-height: 40vh !important;
+        }
+
         .se-tabs {
             display: flex;
             gap: 4px;
@@ -4343,14 +4362,23 @@
         /* ⚡ 자주 쓰는 말 버튼 */
         #se-quick {
             display: flex;
-            flex-wrap: wrap;
-            gap: 5px;
+            flex-wrap: nowrap;
+            gap: 4px;
             margin-top: -2px;
+            /* 한 줄로만. 아주 좁은 화면에서는 옆으로 밀어서 본다. */
+            overflow-x: auto;
+            scrollbar-width: none;
+        }
+
+        #se-quick::-webkit-scrollbar {
+            display: none;
         }
 
         #se-quick button {
+            flex: 0 0 auto;
+            white-space: nowrap;
             min-height: 32px;
-            padding: 5px 11px;
+            padding: 5px 9px;
             border: 1px solid #464c61;
             border-radius: 999px;
             background: #252833;
@@ -5016,7 +5044,7 @@
         panel.id = PANEL_ID;
         panel.innerHTML = `
             <div id="se-head">
-                <span id="se-title">✨ 문장 부풀리기 · v6.24.0</span>
+                <span id="se-title">✨ 문장 부풀리기 · v6.24.1</span>
                 <button id="se-gear" type="button" title="설정">⚙️</button>
                 <button id="se-close" type="button" title="닫기">✕</button>
             </div>
@@ -5040,7 +5068,7 @@
                     <button type="button" data-text="며칠후, ">며칠후,</button>
                     <button type="button" data-text="스킵, ">스킵,</button>
                     <button type="button" data-text="모든 행위가 끝난후, ">모든 행위가 끝난후,</button>
-                    <button type="button" id="se-clear-inputs" title="대사·행동 칸을 한 번에 비워요">🧹 싹 지우기</button>
+                    <button type="button" id="se-clear-inputs" title="대사·행동 칸을 한 번에 비워요" aria-label="대사·행동 칸 싹 지우기">🧹</button>
                 </div>
 
                 <div class="se-tabs" id="se-pov">
@@ -7072,6 +7100,7 @@
                 setFabBadge('');
                 dialogue.value = '';
                 action.value = '';
+                fitInputBoxes();
                 refreshInsertButton();
                 flash('✂️ ' + total + '조각으로 나눠서 모두 보냈어요 ✅');
             }).catch(error => {
@@ -7265,6 +7294,49 @@
         goButton.addEventListener('click', () => run());
 
         /* =========================
+         * 대사 · 행동 칸 자동 높이
+         * - 쓰는 중에 글이 넘치면 그만큼 늘린다(손으로 늘린 크기는 줄이지 않는다).
+         * - 글을 한꺼번에 바꾸거나 지웠을 때는 내용에 맞춰 다시 잡는다.
+         * ========================= */
+        function inputBoxCap(box) {
+            return Math.round(getViewport().height * (box === action ? 0.4 : 0.3));
+        }
+
+        function growInputBox(box) {
+            if (!box.offsetParent) return;
+            if (box.scrollHeight <= box.clientHeight + 1) return;
+
+            const next = Math.min(box.scrollHeight + 2, inputBoxCap(box));
+            if (next > box.offsetHeight) box.style.height = next + 'px';
+        }
+
+        function fitInputBox(box) {
+            /* 먼저 기본 크기로 돌리고, 내용이 넘칠 때만 늘린다. */
+            box.style.height = '';
+            if (box.value) growInputBox(box);
+        }
+
+        function fitInputBoxes() {
+            fitInputBox(dialogue);
+            fitInputBox(action);
+        }
+
+        [dialogue, action].forEach(box => {
+            let queued = false;
+
+            /* 글자마다 높이를 재지 않고 프레임당 한 번만 잰다. */
+            box.addEventListener('input', () => {
+                if (queued) return;
+                queued = true;
+
+                requestAnimationFrame(() => {
+                    queued = false;
+                    growInputBox(box);
+                });
+            });
+        });
+
+        /* =========================
          * ⚡ 자주 쓰는 말 버튼
          * 마지막으로 쓰던 칸(대사 · 행동 · 결과 수정 칸)에 넣는다. 없으면 행동 칸.
          * ========================= */
@@ -7310,6 +7382,8 @@
             /* 결과 수정 칸은 input 신호를 받아야 고친 내용이 반영된다. */
             if (target === outputEdit) {
                 target.dispatchEvent(new Event('input', { bubbles: true }));
+            } else {
+                growInputBox(target);
             }
 
             const where = target === dialogue
@@ -7345,7 +7419,7 @@
                 clearUndoTimer = null;
             }
             clearedBackup = null;
-            clearButton.textContent = '🧹 싹 지우기';
+            clearButton.textContent = '🧹';
             clearButton.classList.remove('undo');
         }
 
@@ -7353,6 +7427,7 @@
             if (clearedBackup) {
                 dialogue.value = clearedBackup.dialogue;
                 action.value = clearedBackup.action;
+                fitInputBoxes();
                 endClearUndo();
                 flash('↩️ 지운 글을 되돌렸어요.');
                 return;
@@ -7366,11 +7441,12 @@
             clearedBackup = { dialogue: dialogue.value, action: action.value };
             dialogue.value = '';
             action.value = '';
+            fitInputBoxes();
 
-            clearButton.textContent = '↩️ 되돌리기';
+            clearButton.textContent = '↩️';
             clearButton.classList.add('undo');
             clearUndoTimer = setTimeout(endClearUndo, 6000);
-            flash('🧹 대사·행동 칸을 비웠어요. 잘못 눌렀으면 ↩️ 되돌리기를 누르세요.');
+            flash('🧹 대사·행동 칸을 비웠어요. 잘못 눌렀으면 ↩️ 를 누르면 되돌려요.');
         });
 
         /* 지운 뒤 새로 쓰기 시작하면 되돌리기는 끝낸다(새 글을 덮어쓰지 않게). */
@@ -7533,6 +7609,7 @@
             if (insertIntoChat(lastResult)) {
                 dialogue.value = '';
                 action.value = '';
+                fitInputBoxes();
                 panel.style.display = 'none';
                 GM_setValue(K_OPEN, false);
             } else {
