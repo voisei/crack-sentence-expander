@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 문장 부풀리기 (Gemini) · 풀기능 모바일 수정판
 // @namespace    https://crack.wrtn.ai
-// @version      6.23.0
+// @version      6.24.0
 // @author       me
 // @description  크랙 서버에서 최신 턴부터 거꾸로 정확히 불러오고, 채팅방별 장기기억(관계 변화·내 상태·할 일·있었던 일)을 자동 정리해 문장 부풀리기에 반영하는 경량판. Gemini 무료 키를 먼저 쓰고 한도를 다 쓰면 유료 키로 전환.
 // @match        https://crack.wrtn.ai/*
@@ -22,6 +22,10 @@
     'use strict';
 
     /*
+     * v6.24.0
+     * - 🧹 싹 지우기 버튼: 대사 · 행동 칸에 쓴 글을 한 번에 지운다.
+     *   잘못 눌렀을 때를 위해 6초 동안 ↩️ 되돌리기로 바뀐다.
+     *
      * v6.23.0
      * - ⚡ 자주 쓰는 말 버튼: "며칠후," "스킵," "모든 행위가 끝난후," 를 한 번 눌러 넣는다(쉼표 포함).
      *   마지막으로 쓰던 칸(대사 · 행동 · 결과 수정 칸)에 들어가고, 쓰던 칸이 없으면 행동 칸에 들어간다.
@@ -4360,6 +4364,20 @@
             background: #41475c;
         }
 
+        /* 🧹 싹 지우기: 오른쪽 끝에, 다른 버튼과 구분되게 */
+        #se-quick #se-clear-inputs {
+            margin-left: auto;
+            border-color: #5b3946;
+            background: #2a1d24;
+            color: #ffb3c1;
+        }
+
+        #se-quick #se-clear-inputs.undo {
+            border-color: #3b5b4c;
+            background: #1d2a24;
+            color: #b3ffd6;
+        }
+
         /* 전지적 시점일 때만 보이는 "상대 대사 · 조연 대사" 켜고 끄기 버튼 */
         #se-omni-row {
             display: none;
@@ -4998,7 +5016,7 @@
         panel.id = PANEL_ID;
         panel.innerHTML = `
             <div id="se-head">
-                <span id="se-title">✨ 문장 부풀리기 · v6.23.0</span>
+                <span id="se-title">✨ 문장 부풀리기 · v6.24.0</span>
                 <button id="se-gear" type="button" title="설정">⚙️</button>
                 <button id="se-close" type="button" title="닫기">✕</button>
             </div>
@@ -5022,6 +5040,7 @@
                     <button type="button" data-text="며칠후, ">며칠후,</button>
                     <button type="button" data-text="스킵, ">스킵,</button>
                     <button type="button" data-text="모든 행위가 끝난후, ">모든 행위가 끝난후,</button>
+                    <button type="button" id="se-clear-inputs" title="대사·행동 칸을 한 번에 비워요">🧹 싹 지우기</button>
                 </div>
 
                 <div class="se-tabs" id="se-pov">
@@ -7278,6 +7297,9 @@
                 piece = ' ' + text;
             }
 
+            /* 지운 뒤 새로 넣는 글이니 되돌리기는 끝낸다. */
+            if (clearedBackup) endClearUndo();
+
             target.value = value.slice(0, start) + piece + value.slice(end);
 
             const caret = start + piece.length;
@@ -7307,6 +7329,55 @@
             const button = event.target.closest('button');
             if (!button || !button.dataset.text) return;
             insertQuickText(button.dataset.text);
+        });
+
+        /* =========================
+         * 🧹 싹 지우기 (대사 · 행동 칸)
+         * 지운 직후 6초 동안은 같은 버튼이 ↩️ 되돌리기가 된다.
+         * ========================= */
+        const clearButton = $('#se-clear-inputs');
+        let clearedBackup = null;
+        let clearUndoTimer = null;
+
+        function endClearUndo() {
+            if (clearUndoTimer) {
+                clearTimeout(clearUndoTimer);
+                clearUndoTimer = null;
+            }
+            clearedBackup = null;
+            clearButton.textContent = '🧹 싹 지우기';
+            clearButton.classList.remove('undo');
+        }
+
+        clearButton.addEventListener('click', () => {
+            if (clearedBackup) {
+                dialogue.value = clearedBackup.dialogue;
+                action.value = clearedBackup.action;
+                endClearUndo();
+                flash('↩️ 지운 글을 되돌렸어요.');
+                return;
+            }
+
+            if (!dialogue.value && !action.value) {
+                flash('지울 글이 없어요 🙂');
+                return;
+            }
+
+            clearedBackup = { dialogue: dialogue.value, action: action.value };
+            dialogue.value = '';
+            action.value = '';
+
+            clearButton.textContent = '↩️ 되돌리기';
+            clearButton.classList.add('undo');
+            clearUndoTimer = setTimeout(endClearUndo, 6000);
+            flash('🧹 대사·행동 칸을 비웠어요. 잘못 눌렀으면 ↩️ 되돌리기를 누르세요.');
+        });
+
+        /* 지운 뒤 새로 쓰기 시작하면 되돌리기는 끝낸다(새 글을 덮어쓰지 않게). */
+        [dialogue, action].forEach(box => {
+            box.addEventListener('input', () => {
+                if (clearedBackup) endClearUndo();
+            });
         });
 
         /* =========================
