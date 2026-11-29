@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 문장 부풀리기 (Gemini) · 풀기능 모바일 수정판
 // @namespace    https://crack.wrtn.ai
-// @version      6.22.0
+// @version      6.23.0
 // @author       me
 // @description  크랙 서버에서 최신 턴부터 거꾸로 정확히 불러오고, 채팅방별 장기기억(관계 변화·내 상태·할 일·있었던 일)을 자동 정리해 문장 부풀리기에 반영하는 경량판. Gemini 무료 키를 먼저 쓰고 한도를 다 쓰면 유료 키로 전환.
 // @match        https://crack.wrtn.ai/*
@@ -22,6 +22,11 @@
     'use strict';
 
     /*
+     * v6.23.0
+     * - ⚡ 자주 쓰는 말 버튼: "며칠후," "스킵," "모든 행위가 끝난후," 를 한 번 눌러 넣는다(쉼표 포함).
+     *   마지막으로 쓰던 칸(대사 · 행동 · 결과 수정 칸)에 들어가고, 쓰던 칸이 없으면 행동 칸에 들어간다.
+     *   글을 쓰던 중이면 커서 자리에, 아니면 맨 뒤에 붙는다.
+     *
      * v6.22.0
      * - ✏️ 수정 버튼: 나온 결과를 직접 고칠 수 있다. 누르면 결과가 글 쓰는 칸으로 바뀌고,
      *   고친 내용은 바로 반영된다(채팅창에 넣기·복사·나눠 보내기 모두 고친 글 그대로).
@@ -4331,6 +4336,30 @@
             color: #fff;
         }
 
+        /* ⚡ 자주 쓰는 말 버튼 */
+        #se-quick {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 5px;
+            margin-top: -2px;
+        }
+
+        #se-quick button {
+            min-height: 32px;
+            padding: 5px 11px;
+            border: 1px solid #464c61;
+            border-radius: 999px;
+            background: #252833;
+            color: #e6e8f0;
+            font-size: 11.5px;
+            font-weight: 750;
+            cursor: pointer;
+        }
+
+        #se-quick button:active {
+            background: #41475c;
+        }
+
         /* 전지적 시점일 때만 보이는 "상대 대사 · 조연 대사" 켜고 끄기 버튼 */
         #se-omni-row {
             display: none;
@@ -4969,7 +4998,7 @@
         panel.id = PANEL_ID;
         panel.innerHTML = `
             <div id="se-head">
-                <span id="se-title">✨ 문장 부풀리기 · v6.22.0</span>
+                <span id="se-title">✨ 문장 부풀리기 · v6.23.0</span>
                 <button id="se-gear" type="button" title="설정">⚙️</button>
                 <button id="se-close" type="button" title="닫기">✕</button>
             </div>
@@ -4988,6 +5017,12 @@
 
                 <div class="se-label">🎬 행동</div>
                 <textarea id="se-action" placeholder="예: 시선을 피하며 작게 웃는다"></textarea>
+
+                <div id="se-quick" title="누르면 쓰던 칸에 바로 들어가요">
+                    <button type="button" data-text="며칠후, ">며칠후,</button>
+                    <button type="button" data-text="스킵, ">스킵,</button>
+                    <button type="button" data-text="모든 행위가 끝난후, ">모든 행위가 끝난후,</button>
+                </div>
 
                 <div class="se-tabs" id="se-pov">
                     <button type="button" data-value="first">1인칭</button>
@@ -7209,6 +7244,70 @@
         }
 
         goButton.addEventListener('click', () => run());
+
+        /* =========================
+         * ⚡ 자주 쓰는 말 버튼
+         * 마지막으로 쓰던 칸(대사 · 행동 · 결과 수정 칸)에 넣는다. 없으면 행동 칸.
+         * ========================= */
+        const quickRow = $('#se-quick');
+        let quickTarget = action;
+
+        [dialogue, action, outputEdit].forEach(box => {
+            box.addEventListener('focus', () => {
+                quickTarget = box;
+            });
+        });
+
+        function insertQuickText(text) {
+            /* 결과 수정 칸은 고치는 중일 때만 대상이 된다. */
+            const target = quickTarget === outputEdit && !editing ? action : quickTarget;
+            const value = target.value;
+            let start = value.length;
+            let end = value.length;
+            let piece = text;
+
+            if (
+                document.activeElement === target &&
+                Number.isFinite(target.selectionStart)
+            ) {
+                /* 쓰던 중이면 커서 자리에 넣는다. */
+                start = target.selectionStart;
+                end = Number.isFinite(target.selectionEnd) ? target.selectionEnd : start;
+            } else if (value && !/\s$/.test(value)) {
+                /* 맨 뒤에 붙일 때는 앞 글과 한 칸 띈다. */
+                piece = ' ' + text;
+            }
+
+            target.value = value.slice(0, start) + piece + value.slice(end);
+
+            const caret = start + piece.length;
+            try {
+                target.setSelectionRange(caret, caret);
+            } catch (_) {}
+
+            /* 결과 수정 칸은 input 신호를 받아야 고친 내용이 반영된다. */
+            if (target === outputEdit) {
+                target.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+
+            const where = target === dialogue
+                ? '💬 대사'
+                : target === outputEdit ? '✏️ 결과 수정' : '🎬 행동';
+            flash('⚡ ' + where + ' 칸에 "' + text.trim() + '" 넣었어요');
+        }
+
+        /* 버튼을 눌러도 쓰던 칸의 커서와 키보드가 그대로 있게 한다. */
+        ['pointerdown', 'mousedown'].forEach(type => {
+            quickRow.addEventListener(type, event => {
+                if (event.target.closest('button')) event.preventDefault();
+            });
+        });
+
+        quickRow.addEventListener('click', event => {
+            const button = event.target.closest('button');
+            if (!button || !button.dataset.text) return;
+            insertQuickText(button.dataset.text);
+        });
 
         /* =========================
          * ✏️ 결과 직접 수정
