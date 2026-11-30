@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 문장 부풀리기 (Gemini) · 풀기능 모바일 수정판
 // @namespace    https://crack.wrtn.ai
-// @version      6.24.1
+// @version      6.25.0
 // @author       me
 // @description  크랙 서버에서 최신 턴부터 거꾸로 정확히 불러오고, 채팅방별 장기기억(관계 변화·내 상태·할 일·있었던 일)을 자동 정리해 문장 부풀리기에 반영하는 경량판. Gemini 무료 키를 먼저 쓰고 한도를 다 쓰면 유료 키로 전환.
 // @match        https://crack.wrtn.ai/*
@@ -22,6 +22,13 @@
     'use strict';
 
     /*
+     * v6.25.0
+     * - 🌍 세계관 칸: 페르소나·문체처럼 ⚙️ 설정에서 칸을 ➕➖로 늘리고 빼며(최대 10칸),
+     *   체크한 칸만 늘리기와 페르소나 추천에 들어간다. 쓰는 대로 자동 저장된다.
+     *   · 세계관의 규칙·용어·분위기에 어긋나지 않게 쓰되, 설정을 설명하듯 늘어놓지 않는다.
+     *   · 최근 대화와 충돌하면 최근 대화를 우선한다.
+     *   · 설정 내보내기/가져오기에도 포함된다.
+     *
      * v6.24.1
      * - 🎬 행동 칸을 크게: 기본 높이를 두 배쯤으로 키우고(대사 칸도 조금),
      *   글이 길어지면 칸이 내용에 맞춰 자동으로 늘어난다(행동 화면의 40%, 대사 30%까지).
@@ -138,6 +145,7 @@
     const K_PERSONAS = 'se_personas';
     const K_PERSONA_HINT = 'se_persona_hint';
     const K_STYLES = 'se_styles';
+    const K_WORLDS = 'se_worlds';                /* 🌍 세계관 칸 */
 
     const K_NAME = 'se_name';
     const K_POV = 'se_pov';
@@ -222,7 +230,7 @@
     /* 설정 동기화에 넣을 항목.
      * 모델 목록은 다시 불러오면 되므로 빼서 코드를 짧게 한다. */
     const SYNC_BASE_KEYS = [
-        K_MODEL, K_PERSONAS, K_PERSONA_HINT, K_STYLES,
+        K_MODEL, K_PERSONAS, K_PERSONA_HINT, K_STYLES, K_WORLDS,
         K_NAME, K_POV, K_OMNI_TALK, K_OMNI_NPC, K_LENGTH, K_CTX_N,
         K_COST_ON, K_COST_USDKRW,
         K_MEM_AUTO, K_MEM_EVERY, K_MEM_USE,
@@ -565,6 +573,11 @@
         return normalizeSlots(raw, Array.isArray(raw) ? 0 : 1);
     }
 
+    function getWorldSlots() {
+        const raw = GM_getValue(K_WORLDS, null);
+        return normalizeSlots(raw, Array.isArray(raw) ? 0 : 1);
+    }
+
     /* 내보내기용: 내용이 빈 칸은 뺀다(앞쪽 keepFirst칸은 자리 유지). */
     function compactSlots(list, keepFirst) {
         return normalizeSlots(list, 0).filter((item, index) =>
@@ -574,6 +587,16 @@
 
     function getActivePersona() {
         return getPersonaSlots()
+            .filter(item => item.on && item.text.trim())
+            .map(item => {
+                const name = item.name.trim();
+                return (name ? '【' + name + '】\n' : '') + item.text.trim();
+            })
+            .join('\n\n');
+    }
+
+    function getActiveWorld() {
+        return getWorldSlots()
             .filter(item => item.on && item.text.trim())
             .map(item => {
                 const name = item.name.trim();
@@ -2447,6 +2470,7 @@
 
         if (Array.isArray(data[K_PERSONAS])) data[K_PERSONAS] = compactSlots(data[K_PERSONAS], 1);
         if (Array.isArray(data[K_STYLES])) data[K_STYLES] = compactSlots(data[K_STYLES], 0);
+        if (Array.isArray(data[K_WORLDS])) data[K_WORLDS] = compactSlots(data[K_WORLDS], 0);
 
         let rooms = 0;
         if (opts.mem && typeof GM_listValues === 'function') {
@@ -2542,6 +2566,7 @@
                         : '다만 상대 캐릭터와 조연·NPC의 대사, 결정, 다음 행동은 절대 쓰지 않는다.');
         const length = GM_getValue(K_LENGTH, 'medium');
         const persona = getActivePersona();
+        const world = getActiveWorld();
         const style = getActiveStyle();
 
         const lines = [
@@ -2553,6 +2578,15 @@
                 : '상대 캐릭터의 다음 대사, 행동, 속마음, 감정, 반응을 새로 쓰지 않는다.',
             '새 사건과 설정을 입력 범위 밖으로 크게 만들지 않는다.'
         ];
+
+        if (world) {
+            lines.push('');
+            lines.push('[세계관 · 배경 설정]');
+            lines.push(world);
+            lines.push('- 이 세계의 규칙·용어·시대상·분위기에 어긋나지 않게 쓴다. 세계관에 없는 설정·기술·제도·지명을 지어내지 않는다.');
+            lines.push('- 세계관은 배경으로만 쓴다. 설정을 설명하듯 늘어놓지 않고, 지금 장면과 관련된 것만 자연스럽게 묻어나게 한다.');
+            lines.push('- 최근 대화에서 드러난 사실과 충돌하면 최근 대화를 우선한다.');
+        }
 
         if (persona) {
             lines.push('');
@@ -2819,6 +2853,7 @@
             '너는 롤플레이 캐릭터 채팅용 유저 캐릭터 페르소나를 만드는 설정 보조다.',
             '제작자 설정, 상세 설명, 프롤로그와 최근 상황을 읽고 세계관에 자연스럽게 맞는 유저 캐릭터를 만든다.',
             '장기기억에 관계 변화나 현재 상태가 있으면 지금 시점 기준으로 반영한다.',
+            '사용자가 적어 둔 세계관이 있으면 그 규칙·용어·시대상에 맞는 캐릭터로 만든다.',
             '상대 캐릭터나 NPC의 설정과 반응을 대신 확정하지 않는다.',
             '한국어로 작성한다.',
             '',
@@ -2838,6 +2873,9 @@
         const user = [
             '[사용자 키워드]',
             keywords.trim() || '(없음)',
+            '',
+            '[세계관 · 사용자가 적어 둔 배경 설정]',
+            getActiveWorld() || '(없음)',
             '',
             '[제작자 설정 / 상세 설명]',
             storyDetail.trim() || '(읽은 설정 없음)',
@@ -5044,7 +5082,7 @@
         panel.id = PANEL_ID;
         panel.innerHTML = `
             <div id="se-head">
-                <span id="se-title">✨ 문장 부풀리기 · v6.24.1</span>
+                <span id="se-title">✨ 문장 부풀리기 · v6.25.0</span>
                 <button id="se-gear" type="button" title="설정">⚙️</button>
                 <button id="se-close" type="button" title="닫기">✕</button>
             </div>
@@ -5271,6 +5309,15 @@
                         <div class="se-label">체크한 칸만 늘리기에 들어가요. ➖로 빼고 ➕로 더해요. 쓰는 대로 저장돼요.</div>
                         <div class="se-slot-list" id="se-persona-list"></div>
                         <button type="button" class="se-add-btn" id="se-persona-add">➕ 페르소나 칸 추가</button>
+                    </div>
+                </details>
+
+                <details class="se-section" id="se-world-section">
+                    <summary><span>🌍 세계관 <span class="se-count" id="se-world-count"></span></span></summary>
+                    <div class="se-section-body">
+                        <div class="se-label">체크한 칸만 늘리기·페르소나 추천에 들어가요. 작품마다 칸을 따로 만들어 두고 체크로 골라 쓰면 편해요. ➖로 빼고 ➕로 더해요. 쓰는 대로 저장돼요.</div>
+                        <div class="se-slot-list" id="se-world-list"></div>
+                        <button type="button" class="se-add-btn" id="se-world-add">➕ 세계관 칸 추가</button>
                     </div>
                 </details>
 
@@ -5681,10 +5728,13 @@
         const featuredText = $('#se-persona-text-0');
         const styleSection = $('#se-style-section');
         const styleList = $('#se-style-list');
+        const worldSection = $('#se-world-section');
+        const worldList = $('#se-world-list');
 
         const slotState = {
             persona: getPersonaSlots(),
-            style: getStyleSlots()
+            style: getStyleSlots(),
+            world: getWorldSlots()
         };
 
         const SLOT_INFO = {
@@ -5701,6 +5751,13 @@
                 list: styleList,
                 add: $('#se-style-add'),
                 count: $('#se-style-count')
+            },
+            world: {
+                label: '세계관',
+                start: 0,
+                list: worldList,
+                add: $('#se-world-add'),
+                count: $('#se-world-count')
             }
         };
 
@@ -5726,6 +5783,7 @@
             readFeatured();
             GM_setValue(K_PERSONAS, slotState.persona.map(item => ({ ...item })));
             GM_setValue(K_STYLES, slotState.style.map(item => ({ ...item })));
+            GM_setValue(K_WORLDS, slotState.world.map(item => ({ ...item })));
             updateSlotCounts();
         }
 
@@ -5736,7 +5794,7 @@
         }
 
         function updateSlotCounts() {
-            ['persona', 'style'].forEach(type => {
+            ['persona', 'style', 'world'].forEach(type => {
                 const info = SLOT_INFO[type];
                 const items = slotState[type].slice(info.start);
                 const applied = items.filter(item => item.on && item.text.trim()).length;
@@ -5786,7 +5844,7 @@
             head.append(on, name, del);
 
             const text = document.createElement('textarea');
-            text.className = 'se-slot-text' + (type === 'style' ? ' se-style-box' : '');
+            text.className = 'se-slot-text' + (type !== 'persona' ? ' se-style-box' : '');
             text.value = item.text;
             text.placeholder = info.label + ' 내용을 입력하세요';
 
@@ -5806,7 +5864,7 @@
             info.list.appendChild(fragment);
             updateSlotCounts();
 
-            if (type === 'style') fitAllStyleBoxes();
+            if (type !== 'persona') fitAllStyleBoxes();
         }
 
         function slotFromEvent(event) {
@@ -5893,15 +5951,19 @@
             });
         }
 
+        /* 문체 · 세계관 칸 중 지금 펼쳐져 있는 쪽만 높이를 맞춘다. */
         function fitAllStyleBoxes() {
-            if (!settings.classList.contains('show') || !styleSection.open) return;
+            if (!settings.classList.contains('show')) return;
 
             requestAnimationFrame(() => {
-                styleList.querySelectorAll('textarea.se-style-box').forEach(fitStyleBox);
+                [[styleSection, styleList], [worldSection, worldList]].forEach(pair => {
+                    if (!pair[0] || !pair[0].open) return;
+                    pair[1].querySelectorAll('textarea.se-style-box').forEach(fitStyleBox);
+                });
             });
         }
 
-        ['persona', 'style'].forEach(type => {
+        ['persona', 'style', 'world'].forEach(type => {
             const info = SLOT_INFO[type];
 
             info.list.addEventListener('input', event => {
@@ -5913,7 +5975,7 @@
                     hit.item.name = target.value;
                 } else if (target.classList.contains('se-slot-text')) {
                     hit.item.text = target.value;
-                    if (type === 'style') queueGrow(target);
+                    if (type !== 'persona') queueGrow(target);
                 } else {
                     return;
                 }
@@ -5940,18 +6002,21 @@
             info.add.addEventListener('click', () => addSlot(type));
         });
 
-        styleList.addEventListener('focusin', event => {
-            const target = event.target;
-            if (target && target.classList && target.classList.contains('se-style-box')) {
-                queueGrow(target);
-            }
+        [styleList, worldList].forEach(list => {
+            list.addEventListener('focusin', event => {
+                const target = event.target;
+                if (target && target.classList && target.classList.contains('se-style-box')) {
+                    queueGrow(target);
+                }
+            });
         });
 
-        if (styleSection) {
-            styleSection.addEventListener('toggle', () => {
-                if (styleSection.open) fitAllStyleBoxes();
+        [styleSection, worldSection].forEach(section => {
+            if (!section) return;
+            section.addEventListener('toggle', () => {
+                if (section.open) fitAllStyleBoxes();
             });
-        }
+        });
 
         /* 맨 위 추천 페르소나 칸 */
         featuredOn.checked = slotState.persona[0].on;
@@ -5963,6 +6028,7 @@
 
         renderSlotList('persona');
         renderSlotList('style');
+        renderSlotList('world');
 
         /* 다른 앱으로 넘어가거나 탭을 닫을 때 안 저장된 내용이 있으면 바로 저장한다. */
         document.addEventListener('visibilitychange', () => {
