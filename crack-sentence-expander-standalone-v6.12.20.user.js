@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 문장 부풀리기 (Gemini) · 풀기능 모바일 수정판
 // @namespace    https://crack.wrtn.ai
-// @version      6.25.0
+// @version      6.26.0
 // @author       me
 // @description  크랙 서버에서 최신 턴부터 거꾸로 정확히 불러오고, 채팅방별 장기기억(관계 변화·내 상태·할 일·있었던 일)을 자동 정리해 문장 부풀리기에 반영하는 경량판. Gemini 무료 키를 먼저 쓰고 한도를 다 쓰면 유료 키로 전환.
 // @match        https://crack.wrtn.ai/*
@@ -22,6 +22,15 @@
     'use strict';
 
     /*
+     * v6.26.0
+     * - ✂️ 나눠 보내기를 "연달아 보내기"로 바꿨다: 내 채팅 → 내 채팅 → AI 답변 한 번.
+     *   예전에는 조각마다 AI 답변을 기다려서 "내 채팅 → 답변 → 내 채팅 → 답변"이 됐다.
+     *   · 조각을 보낸 직후 입력창 옆 ■ 중지 버튼을 눌러 AI 답변 생성을 끊고, 바로 다음 조각을 보낸다.
+     *     마지막 조각만 그대로 두어 AI가 전체에 한 번 답하게 한다.
+     *   · 중지 버튼을 못 찾으면 예전처럼 답변이 끝나길 기다렸다가 보내고, 끝난 뒤 그 사실을 알려 준다.
+     *   · 중지했더니 방금 보낸 조각까지 사라지는 경우를 감지하면 멈추고 알려 준다.
+     *   · ⚙️ 설정 → ✂️ 긴 글 나눠 보내기 → "연달아 보내기"를 끄면 예전 방식(조각마다 답변)으로 돌아간다.
+     *
      * v6.25.0
      * - 🌍 세계관 칸: 페르소나·문체처럼 ⚙️ 설정에서 칸을 ➕➖로 늘리고 빼며(최대 10칸),
      *   체크한 칸만 늘리기와 페르소나 추천에 들어간다. 쓰는 대로 자동 저장된다.
@@ -189,6 +198,10 @@
     const SPLIT_SEND_CONFIRM_MS = 8000;          /* 전송 뒤 입력창이 비워지길 기다리는 시간 */
     const SPLIT_FIRST_BUTTON_WAIT_MS = 6000;
     const SPLIT_BUTTON_WAIT_MS = 30000;
+    const K_SPLIT_CHAIN = 'se_split_chain';      /* 조각 사이 AI 답변을 끊고 연달아 보낼지 */
+    const SPLIT_STOP_FIND_MS = 6000;             /* 보낸 뒤 중지 버튼이 나타나길 기다리는 시간 */
+    const SPLIT_STOP_GONE_MS = 6000;             /* 중지를 누른 뒤 생성이 멈추길 기다리는 시간 */
+    const SPLIT_STOP_FAST_MS = 2500;             /* 이 안에 멈춰야 "중지가 먹혔다"고 본다 */
 
     const PANEL_ID = 'se-panel';
     const FAB_ID = 'se-fab';
@@ -234,7 +247,7 @@
         K_NAME, K_POV, K_OMNI_TALK, K_OMNI_NPC, K_LENGTH, K_CTX_N,
         K_COST_ON, K_COST_USDKRW,
         K_MEM_AUTO, K_MEM_EVERY, K_MEM_USE,
-        K_SPLIT_ON, K_SPLIT_MAX
+        K_SPLIT_ON, K_SPLIT_MAX, K_SPLIT_CHAIN
     ];
     const SYNC_SECRET_KEYS = [K_APIKEY, K_APIKEY_FREE];
     const SYNC_COST_KEYS = [
@@ -3704,6 +3717,10 @@
         return GM_getValue(K_SPLIT_ON, true) !== false;
     }
 
+    function splitChainOn() {
+        return GM_getValue(K_SPLIT_CHAIN, true) !== false;
+    }
+
     function getSplitLimit() {
         const saved = clamp(
             parseInt(GM_getValue(K_SPLIT_MAX, SPLIT_DEFAULT_MAX), 10) || SPLIT_DEFAULT_MAX,
@@ -3837,6 +3854,7 @@
     }
 
     const SEND_WORDS = /보내|전송|send|submit/i;
+    const STOP_WORDS = /stop|중지|중단|멈춤|멈추|정지/i;
     const NOT_SEND_WORDS = /stop|중지|중단|멈춤|멈추|취소|cancel|첨부|attach|upload|업로드|이미지|image|사진|photo|파일|file|mic|음성|voice|추가|plus|설정|setting|menu|메뉴|더보기|more|닫기|close|추천|suggest|자동/i;
 
     function buttonLabelText(button) {
@@ -3924,6 +3942,129 @@
         }
 
         return null;
+    }
+
+    /* 입력창을 둘러싼 영역(입력 줄)에 있는 버튼들. */
+    function nearInputButtons(input) {
+        if (!input) return [];
+
+        const panel = document.getElementById(PANEL_ID);
+        const fab = document.getElementById(FAB_ID);
+        const viewport = getViewport();
+        let node = input.parentElement;
+        let scope = null;
+
+        for (let depth = 0; node && node !== document.body && depth < 7; depth++) {
+            if (depth > 1 && node.getBoundingClientRect().height > viewport.height * 0.5) break;
+            scope = node;
+            node = node.parentElement;
+        }
+
+        if (!scope) return [];
+
+        return Array.from(scope.querySelectorAll('button, [role="button"]')).filter(button =>
+            button !== fab &&
+            !(panel && panel.contains(button)) &&
+            isVisible(button)
+        );
+    }
+
+    /* AI 답변 생성 중에 나타나는 ■ 중지 버튼을 찾는다.
+     * 1) 이름에 "중지/stop"이 있는 버튼.
+     * 2) 이름이 없으면: 전송 버튼이 있던 바로 그 자리에, 전송 버튼과 다른 모양으로,
+     *    답변 생성 전에는 없던 모양으로 나타난 버튼.
+     * 다른 버튼(첨부·마이크·자동 진행 등)을 잘못 누르지 않도록 조건을 좁게 잡는다. */
+    function findStopButton(input, ctx) {
+        let byShape = null;
+
+        for (const button of nearInputButtons(input)) {
+            if (isButtonDisabled(button)) continue;
+
+            const label = buttonLabelText(button);
+            const sig = buttonShapeSig(button);
+            const idle = !!(ctx.idleSigs && ctx.idleSigs.has(sig));
+
+            if (STOP_WORDS.test(label)) {
+                if (!idle) return button;
+                continue;
+            }
+
+            if (SEND_WORDS.test(label) || NOT_SEND_WORDS.test(label)) continue;
+            if (!ctx.sendSig || !ctx.sendRect || !ctx.idleSigs) continue;
+            if (idle || sig === ctx.sendSig) continue;
+
+            const rect = button.getBoundingClientRect();
+            const dx = (rect.left + rect.width / 2) - (ctx.sendRect.left + ctx.sendRect.width / 2);
+            const dy = (rect.top + rect.height / 2) - (ctx.sendRect.top + ctx.sendRect.height / 2);
+
+            if (Math.abs(dx) <= 28 && Math.abs(dy) <= 28) byShape = button;
+        }
+
+        return byShape;
+    }
+
+    /* 방금 보낸 조각에 대한 AI 답변 생성을 끊는다(연달아 보내기).
+     * 'stopped'      끊었다 → 바로 다음 조각을 보내면 된다.
+     * 'ended'        중지를 눌렀지만 한참 뒤에야 멈췄다(답변이 그냥 끝난 것으로 보임) → 다음 조각을 보내면 된다.
+     * 'none'         중지 버튼을 못 찾았거나 눌러도 안 멈췄다 → 답변이 끝나길 기다려야 한다.
+     * 'rolled-back'  중지했더니 방금 보낸 조각까지 사라졌다. */
+    async function stopReplyAfterSend(ctx) {
+        const squash = text => String(text || '').replace(/[\s*_~`>#"“”'‘’-]+/g, '');
+        const key = squash(ctx.part).slice(0, 30);
+
+        /* 방금 보낸 조각이 화면의 새 메시지로 보이는지 */
+        const sentVisible = () => !!key && topLevelChatGroups().some(group =>
+            !ctx.knownIds.has(group.getAttribute('data-message-group-id') || '') &&
+            squash(getRawNodeText(group)).includes(key)
+        );
+
+        const findStop = () => {
+            const input = findChatInput();
+            return input ? findStopButton(input, ctx) : null;
+        };
+
+        /* 1) 중지 버튼이 나타나길 기다린다. */
+        const findUntil = Date.now() + SPLIT_STOP_FIND_MS;
+        let button = findStop();
+
+        while (!button) {
+            ctx.alive();
+            if (Date.now() > findUntil) return 'none';
+            await waitMs(150);
+            button = findStop();
+        }
+
+        ctx.alive();
+        let seen = sentVisible();
+        button.click();
+        const clickedAt = Date.now();
+
+        /* 2) 중지 버튼이 사라질 때까지(= 생성이 멈출 때까지) 기다린다. */
+        const goneUntil = Date.now() + SPLIT_STOP_GONE_MS;
+        let clear = 0;
+
+        while (clear < 2) {
+            await waitMs(150);
+            ctx.alive();
+            seen = seen || sentVisible();
+            clear = findStop() ? 0 : clear + 1;
+            if (clear < 2 && Date.now() > goneUntil) return 'none';
+        }
+
+        /* 중지가 먹혔으면 버튼은 곧바로 사라진다. 한참 걸렸다면 답변이 그냥 끝난 것이다. */
+        const slow = Date.now() - clickedAt > SPLIT_STOP_FAST_MS;
+
+        /* 3) 중지했더니 보낸 조각까지 되돌려졌는지 확인한다. */
+        await waitMs(400);
+        ctx.alive();
+
+        const input = findChatInput();
+        const restored = input ? readChatInputText(input).trim() : '';
+
+        if (restored && restored === ctx.part.trim()) return 'rolled-back';
+        if (seen && !sentVisible()) return 'rolled-back';
+
+        return slow ? 'ended' : 'stopped';
     }
 
     /* 전송 버튼을 못 찾았을 때의 예비 방법: 폼 제출 또는 Enter 키. */
@@ -4109,12 +4250,24 @@
     }
 
     /* parts[startIndex]부터 차례로 보낸다.
+     * options.chain이 켜져 있으면 조각 사이에 AI 답변이 끼지 않게 한다:
+     * 조각을 보낸 직후 답변 생성을 중지시키고 바로 다음 조각을 보낸다
+     * (내 채팅 → 내 채팅 → AI 답변 한 번). 중지 버튼을 못 찾으면 답변이 끝나길 기다렸다가 보낸다.
      * 멈추면 Error를 던지고, error.nextIndex가 "다음에 이어 보낼 조각 번호"다.
-     * onStep(index, 'send' | 'wait')로 진행 상황을 알린다. */
-    async function sendPartsToChat(parts, startIndex, job, onStep) {
+     * 끝나면 { stopped, waited }(답변을 끊은 횟수 · 못 끊어서 기다린 횟수)를 돌려준다.
+     * onStep(index, 'send' | 'stop' | 'wait')로 진행 상황을 알린다. */
+    async function sendPartsToChat(parts, startIndex, job, onStep, options) {
+        const chain = !!(options && options.chain);
         const roomKey = getCurrentRoomKey();
         const total = parts.length;
+        const result = { stopped: 0, waited: 0 };
         let sendSig = '';
+        let sendRect = null;
+        let idleSigs = null;
+
+        const step = (index, phase) => {
+            if (typeof onStep === 'function') onStep(index, phase);
+        };
 
         const alive = nextIndex => {
             if (job.cancelled) {
@@ -4130,7 +4283,7 @@
             index === total - 1
                 ? '마지막 조각을 입력창에 넣어 뒀는데 전송 버튼을 못 눌렀어요.\n직접 전송을 눌러 주세요.'
                 : (index + 1) + '번째 조각을 입력창에 넣어 뒀는데 전송 버튼을 못 눌렀어요.\n' +
-                    '직접 전송을 누르고, 답장이 끝나면 아래 버튼으로 이어 보내 주세요.',
+                    '직접 전송을 누르고, 아래 버튼으로 이어 보내 주세요.',
             index + 1,
             { filled: true }
         );
@@ -4139,7 +4292,7 @@
             const part = parts[i];
 
             alive(i);
-            if (typeof onStep === 'function') onStep(i, 'send');
+            step(i, 'send');
 
             let input = findChatInput();
             if (!input) {
@@ -4152,6 +4305,12 @@
                     '입력창에 다른 글이 남아 있어서 멈췄어요.\n먼저 보내거나 지운 뒤 다시 눌러 주세요.',
                     i
                 );
+            }
+
+            /* 답변 생성 전(평소)의 입력 줄 버튼 모양을 기억해 둔다.
+             * 나중에 "새로 나타난 버튼 = 중지 버튼"을 가려내는 기준이다. */
+            if (chain && !idleSigs) {
+                idleSigs = new Set(nearInputButtons(input).map(buttonShapeSig));
             }
 
             /* 보내기 전 상태를 기억해 둔다(답장이 왔는지 비교하는 기준). */
@@ -4199,6 +4358,13 @@
 
                         /* 첫 조각 때 누른 전송 버튼과 생김새가 같을 때만 누른다(중지 버튼 오인 방지). */
                         if (!isButtonDisabled(button) && (!sendSig || sig === sendSig)) {
+                            const rect = button.getBoundingClientRect();
+                            sendRect = {
+                                left: rect.left,
+                                top: rect.top,
+                                width: rect.width,
+                                height: rect.height
+                            };
                             button.click();
                             sendSig = sig;
                             break;
@@ -4219,7 +4385,41 @@
             if (i === total - 1) break;
 
             alive(i + 1);
-            if (typeof onStep === 'function') onStep(i, 'wait');
+
+            /* 연달아 보내기: AI 답변을 끊고 곧바로 다음 조각으로 넘어간다. */
+            if (chain) {
+                step(i, 'stop');
+
+                const cut = await stopReplyAfterSend({
+                    part,
+                    knownIds,
+                    sendSig,
+                    sendRect,
+                    idleSigs,
+                    alive: () => alive(i + 1)
+                });
+
+                if (cut === 'rolled-back') {
+                    throw splitStop(
+                        'AI 답변을 중지하니 크랙이 방금 보낸 조각까지 되돌렸어요.\n' +
+                            '⚙️ 설정 → ✂️ 긴 글 나눠 보내기에서 "연달아 보내기"를 끄고 다시 보내 주세요.',
+                        i
+                    );
+                }
+
+                if (cut === 'stopped' || cut === 'ended') {
+                    /* 'ended'는 답변이 끼어든 것이므로 끝난 뒤 안내할 수 있게 따로 센다. */
+                    if (cut === 'stopped') result.stopped++;
+                    else result.waited++;
+
+                    await waitMs(300);
+                    continue;
+                }
+            }
+
+            /* 답변을 못 끊었으면(또는 연달아 보내기를 껐으면) 답변이 끝나길 기다린다. */
+            result.waited++;
+            step(i, 'wait');
 
             try {
                 await waitForReplyDone({
@@ -4239,6 +4439,8 @@
 
             await waitMs(500);
         }
+
+        return result;
     }
 
     /* =========================
@@ -5082,7 +5284,7 @@
         panel.id = PANEL_ID;
         panel.innerHTML = `
             <div id="se-head">
-                <span id="se-title">✨ 문장 부풀리기 · v6.25.0</span>
+                <span id="se-title">✨ 문장 부풀리기 · v6.26.0</span>
                 <button id="se-gear" type="button" title="설정">⚙️</button>
                 <button id="se-close" type="button" title="닫기">✕</button>
             </div>
@@ -5236,7 +5438,13 @@
                             <span>자 넘으면 나눠 보내기</span>
                         </div>
 
-                        <div class="se-label">부풀린 글이 이 글자 수를 넘으면 문단 단위로 고르게 나눠요. 버튼을 누르면 첫 조각을 보내고, 상대 답장이 끝난 뒤 다음 조각을 알아서 보내요. 조각마다 상대 답장이 한 번씩 와요.</div>
+                        <div class="se-label">부풀린 글이 이 글자 수를 넘으면 문단 단위로 고르게 나눠서 차례로 보내요.</div>
+
+                        <label class="se-check-row" for="se-split-chain">
+                            <input type="checkbox" id="se-split-chain">
+                            <span>연달아 보내기 (조각 사이 AI 답변 끊기)</span>
+                            <span class="se-check-sub">켜면 조각을 보낸 직후 ■ 중지를 눌러 AI 답변을 끊고 바로 다음 조각을 보내요. 내 채팅 → 내 채팅 → AI 답변 한 번. 끄면 조각마다 답변을 받아요.</span>
+                        </label>
                     </div>
                 </details>
 
@@ -7076,8 +7284,10 @@
          * ========================= */
         const splitOnBox = $('#se-split-on');
         const splitMaxInput = $('#se-split-max');
+        const splitChainBox = $('#se-split-chain');
 
         splitOnBox.checked = splitSendOn();
+        splitChainBox.checked = splitChainOn();
         splitMaxInput.value = clamp(
             parseInt(GM_getValue(K_SPLIT_MAX, SPLIT_DEFAULT_MAX), 10) || SPLIT_DEFAULT_MAX,
             SPLIT_LIMIT_MIN,
@@ -7094,10 +7304,12 @@
             splitMaxInput.value = max;
             GM_setValue(K_SPLIT_ON, splitOnBox.checked);
             GM_setValue(K_SPLIT_MAX, max);
+            GM_setValue(K_SPLIT_CHAIN, splitChainBox.checked);
             refreshInsertButton();
         }
 
         splitOnBox.addEventListener('change', saveSplitSettings);
+        splitChainBox.addEventListener('change', saveSplitSettings);
         splitMaxInput.addEventListener('change', saveSplitSettings);
 
         function planSplitParts(text) {
@@ -7145,6 +7357,7 @@
         function startSplitSend(parts, startIndex) {
             const job = { cancelled: false };
             const total = parts.length;
+            const chain = splitChainOn();
 
             splitJob = job;
             splitPending = null;
@@ -7160,15 +7373,27 @@
                 setFabBadge(label);
                 holdStatus(phase === 'wait'
                     ? '✂️ ' + label + ' 보냈어요 · 상대 답장이 끝나길 기다리는 중…'
-                    : '✂️ ' + label + ' 보내는 중…');
-            }).then(() => {
+                    : phase === 'stop'
+                        ? '✂️ ' + label + ' 보냈어요 · AI 답변을 끊고 다음 조각을 보낼게요…'
+                        : '✂️ ' + label + ' 보내는 중…');
+            }, { chain }).then(result => {
                 splitJob = null;
                 setFabBadge('');
                 dialogue.value = '';
                 action.value = '';
                 fitInputBoxes();
                 refreshInsertButton();
-                flash('✂️ ' + total + '조각으로 나눠서 모두 보냈어요 ✅');
+
+                if (chain && result && result.waited) {
+                    /* 다음에 창을 열었을 때도 보이게 지워지지 않는 안내로 남긴다. */
+                    flash(
+                        '✂️ ' + total + '조각을 모두 보냈어요. 다만 AI 답변을 끊지 못해서(■ 중지 버튼을 못 찾았거나 눌러도 안 멈춤) ' +
+                            '조각 사이에 답변이 ' + result.waited + '번 들어갔어요.',
+                        true
+                    );
+                } else {
+                    flash('✂️ ' + total + '조각으로 나눠서 모두 보냈어요 ✅');
+                }
             }).catch(error => {
                 splitJob = null;
                 setFabBadge('');
