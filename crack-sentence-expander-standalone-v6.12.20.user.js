@@ -23,8 +23,8 @@
 
     /*
      * v6.26.0
-     * - 🧹 추천 페르소나 칸 싹 지우기 버튼: ⚙️ 설정 맨 위 추천 페르소나 칸의
-     *   키워드 · 이름 · 추천 결과를 한 번에 비운다(체크도 풀린다).
+     * - 🧹 키워드 지우기 버튼: ⚙️ 설정 맨 위 추천 페르소나의 키워드 입력 칸을 한 번에 비운다.
+     *   (추천 결과 · 이름은 건드리지 않는다.)
      *   잘못 눌렀을 때를 위해 6초 동안 ↩️ 되돌리기로 바뀐다.
      *
      * v6.25.0
@@ -4670,7 +4670,7 @@
             font-weight: 850;
         }
 
-        /* 🧹 추천 칸 싹 지우기: 제목 오른쪽에 작게 */
+        /* 🧹 키워드 지우기: 제목 오른쪽에 작게 */
         #se-persona-clear {
             flex: 0 0 auto;
             min-height: 32px;
@@ -5193,8 +5193,8 @@
                         <button
                             id="se-persona-clear"
                             type="button"
-                            title="키워드·이름·추천 결과를 한 번에 비워요"
-                        >🧹 싹 지우기</button>
+                            title="추천 키워드 칸을 한 번에 비워요"
+                        >🧹 키워드 지우기</button>
                     </div>
 
                     <textarea
@@ -6366,14 +6366,14 @@
         });
 
         /* =========================
-         * 🧹 추천 페르소나 칸 싹 지우기 (키워드 · 이름 · 추천 결과)
+         * 🧹 키워드 지우기 (추천 키워드 입력 칸만)
          * 지운 직후 6초 동안은 같은 버튼이 ↩️ 되돌리기가 된다.
          * ========================= */
         const personaClearButton = $('#se-persona-clear');
-        const PERSONA_CLEAR_LABEL = '🧹 싹 지우기';
+        const PERSONA_CLEAR_LABEL = '🧹 키워드 지우기';
         const PERSONA_CLEARED_TEXT =
-            '🧹 추천 페르소나 칸을 비웠어요. 잘못 눌렀으면 ↩️ 되돌리기를 누르면 돼요.';
-        let personaBackup = null;
+            '🧹 키워드 칸을 비웠어요. 잘못 눌렀으면 ↩️ 되돌리기를 누르면 돼요.';
+        let personaHintBackup = null;
         let personaUndoTimer = null;
 
         function endPersonaClearUndo() {
@@ -6381,7 +6381,7 @@
                 clearTimeout(personaUndoTimer);
                 personaUndoTimer = null;
             }
-            personaBackup = null;
+            personaHintBackup = null;
             personaClearButton.textContent = PERSONA_CLEAR_LABEL;
             personaClearButton.classList.remove('undo');
 
@@ -6392,36 +6392,26 @@
         }
 
         /* 칸에 값을 넣고 바로 저장한다(새로고침해도 지운/되돌린 상태 그대로). */
-        function writePersonaBox(data) {
-            personaHint.value = data.hint;
-            featuredOn.checked = data.on;
-            featuredName.value = data.name;
-            featuredText.value = data.text;
-            featuredText.style.height = '';
-            GM_setValue(K_PERSONA_HINT, data.hint.trim());
-            saveSlots();
+        function writePersonaHint(text) {
+            personaHint.value = text;
+            GM_setValue(K_PERSONA_HINT, text.trim());
         }
 
         personaClearButton.addEventListener('click', () => {
-            if (personaBackup) {
-                writePersonaBox(personaBackup);
+            if (personaHintBackup !== null) {
+                writePersonaHint(personaHintBackup);
                 endPersonaClearUndo();
-                setInfo(personaStatus, '↩️ 지운 내용을 되돌렸어요.', false);
+                setInfo(personaStatus, '↩️ 지운 키워드를 되돌렸어요.', false);
                 return;
             }
 
-            if (!personaHint.value && !featuredName.value && !featuredText.value) {
+            if (!personaHint.value) {
                 setInfo(personaStatus, '지울 글이 없어요 🙂', false);
                 return;
             }
 
-            personaBackup = {
-                hint: personaHint.value,
-                on: featuredOn.checked,
-                name: featuredName.value,
-                text: featuredText.value
-            };
-            writePersonaBox({ hint: '', on: false, name: '', text: '' });
+            personaHintBackup = personaHint.value;
+            writePersonaHint('');
 
             personaClearButton.textContent = '↩️ 되돌리기';
             personaClearButton.classList.add('undo');
@@ -6430,13 +6420,8 @@
         });
 
         /* 지운 뒤 새로 쓰기 시작하면 되돌리기는 끝낸다(새 글을 덮어쓰지 않게). */
-        [personaHint, featuredName, featuredText].forEach(box => {
-            box.addEventListener('input', () => {
-                if (personaBackup) endPersonaClearUndo();
-            });
-        });
-        featuredOn.addEventListener('change', () => {
-            if (personaBackup) endPersonaClearUndo();
+        personaHint.addEventListener('input', () => {
+            if (personaHintBackup !== null) endPersonaClearUndo();
         });
 
         /* 페르소나 자동추천 */
@@ -6494,9 +6479,6 @@
                 prompt.user,
                 '페르소나 추천',
                 (text, costInfo) => {
-                    /* 지운 뒤 새 추천이 왔으면 되돌리기는 끝낸다(새 결과를 덮어쓰지 않게). */
-                    if (personaBackup) endPersonaClearUndo();
-
                     /* 추천 결과는 항상 맨 위 1번 칸에 넣는다. */
                     featuredOn.checked = true;
                     featuredText.value = text;
