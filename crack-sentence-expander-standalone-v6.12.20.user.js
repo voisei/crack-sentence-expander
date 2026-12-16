@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 문장 부풀리기 (Gemini) · 풀기능 모바일 수정판
 // @namespace    https://crack.wrtn.ai
-// @version      6.25.0
+// @version      6.26.0
 // @author       me
 // @description  크랙 서버에서 최신 턴부터 거꾸로 정확히 불러오고, 채팅방별 장기기억(관계 변화·내 상태·할 일·있었던 일)을 자동 정리해 문장 부풀리기에 반영하는 경량판. Gemini 무료 키를 먼저 쓰고 한도를 다 쓰면 유료 키로 전환.
 // @match        https://crack.wrtn.ai/*
@@ -22,6 +22,11 @@
     'use strict';
 
     /*
+     * v6.26.0
+     * - 🧹 추천 페르소나 칸 싹 지우기 버튼: ⚙️ 설정 맨 위 추천 페르소나 칸의
+     *   키워드 · 이름 · 추천 결과를 한 번에 비운다(체크도 풀린다).
+     *   잘못 눌렀을 때를 위해 6초 동안 ↩️ 되돌리기로 바뀐다.
+     *
      * v6.25.0
      * - 🌍 세계관 칸: 페르소나·문체처럼 ⚙️ 설정에서 칸을 ➕➖로 늘리고 빼며(최대 10칸),
      *   체크한 칸만 늘리기와 페르소나 추천에 들어간다. 쓰는 대로 자동 저장된다.
@@ -4651,10 +4656,39 @@
             background: rgba(108,123,255,.08);
         }
 
+        #se-persona-featured-head {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+
         #se-persona-featured-title {
+            flex: 1 1 auto;
+            min-width: 0;
             color: #fff;
             font-size: 13px;
             font-weight: 850;
+        }
+
+        /* 🧹 추천 칸 싹 지우기: 제목 오른쪽에 작게 */
+        #se-persona-clear {
+            flex: 0 0 auto;
+            min-height: 32px;
+            padding: 5px 10px;
+            border: 1px solid #5b3946;
+            border-radius: 999px;
+            background: #2a1d24;
+            color: #ffb3c1;
+            font-size: 11.5px;
+            font-weight: 750;
+            white-space: nowrap;
+            cursor: pointer;
+        }
+
+        #se-persona-clear.undo {
+            border-color: #3b5b4c;
+            background: #1d2a24;
+            color: #b3ffd6;
         }
 
         #se-persona-result {
@@ -5082,7 +5116,7 @@
         panel.id = PANEL_ID;
         panel.innerHTML = `
             <div id="se-head">
-                <span id="se-title">✨ 문장 부풀리기 · v6.25.0</span>
+                <span id="se-title">✨ 문장 부풀리기 · v6.26.0</span>
                 <button id="se-gear" type="button" title="설정">⚙️</button>
                 <button id="se-close" type="button" title="닫기">✕</button>
             </div>
@@ -5154,7 +5188,14 @@
 
             <div id="se-settings">
                 <div id="se-persona-featured">
-                    <div id="se-persona-featured-title">🎭 추천 페르소나 · 맨 위 고정</div>
+                    <div id="se-persona-featured-head">
+                        <div id="se-persona-featured-title">🎭 추천 페르소나 · 맨 위 고정</div>
+                        <button
+                            id="se-persona-clear"
+                            type="button"
+                            title="키워드·이름·추천 결과를 한 번에 비워요"
+                        >🧹 싹 지우기</button>
+                    </div>
 
                     <textarea
                         id="se-persona-hint"
@@ -6324,6 +6365,80 @@
             setInfo($('#se-fetch-status'), '두 칸을 서로 바꿨어요 ⇅', false);
         });
 
+        /* =========================
+         * 🧹 추천 페르소나 칸 싹 지우기 (키워드 · 이름 · 추천 결과)
+         * 지운 직후 6초 동안은 같은 버튼이 ↩️ 되돌리기가 된다.
+         * ========================= */
+        const personaClearButton = $('#se-persona-clear');
+        const PERSONA_CLEAR_LABEL = '🧹 싹 지우기';
+        const PERSONA_CLEARED_TEXT =
+            '🧹 추천 페르소나 칸을 비웠어요. 잘못 눌렀으면 ↩️ 되돌리기를 누르면 돼요.';
+        let personaBackup = null;
+        let personaUndoTimer = null;
+
+        function endPersonaClearUndo() {
+            if (personaUndoTimer) {
+                clearTimeout(personaUndoTimer);
+                personaUndoTimer = null;
+            }
+            personaBackup = null;
+            personaClearButton.textContent = PERSONA_CLEAR_LABEL;
+            personaClearButton.classList.remove('undo');
+
+            /* 되돌릴 수 없게 된 뒤에는 "되돌리기를 누르면 돼요" 안내를 남겨 두지 않는다. */
+            if (personaStatus.textContent === PERSONA_CLEARED_TEXT) {
+                setInfo(personaStatus, '', false);
+            }
+        }
+
+        /* 칸에 값을 넣고 바로 저장한다(새로고침해도 지운/되돌린 상태 그대로). */
+        function writePersonaBox(data) {
+            personaHint.value = data.hint;
+            featuredOn.checked = data.on;
+            featuredName.value = data.name;
+            featuredText.value = data.text;
+            featuredText.style.height = '';
+            GM_setValue(K_PERSONA_HINT, data.hint.trim());
+            saveSlots();
+        }
+
+        personaClearButton.addEventListener('click', () => {
+            if (personaBackup) {
+                writePersonaBox(personaBackup);
+                endPersonaClearUndo();
+                setInfo(personaStatus, '↩️ 지운 내용을 되돌렸어요.', false);
+                return;
+            }
+
+            if (!personaHint.value && !featuredName.value && !featuredText.value) {
+                setInfo(personaStatus, '지울 글이 없어요 🙂', false);
+                return;
+            }
+
+            personaBackup = {
+                hint: personaHint.value,
+                on: featuredOn.checked,
+                name: featuredName.value,
+                text: featuredText.value
+            };
+            writePersonaBox({ hint: '', on: false, name: '', text: '' });
+
+            personaClearButton.textContent = '↩️ 되돌리기';
+            personaClearButton.classList.add('undo');
+            personaUndoTimer = setTimeout(endPersonaClearUndo, 6000);
+            setInfo(personaStatus, PERSONA_CLEARED_TEXT, false);
+        });
+
+        /* 지운 뒤 새로 쓰기 시작하면 되돌리기는 끝낸다(새 글을 덮어쓰지 않게). */
+        [personaHint, featuredName, featuredText].forEach(box => {
+            box.addEventListener('input', () => {
+                if (personaBackup) endPersonaClearUndo();
+            });
+        });
+        featuredOn.addEventListener('change', () => {
+            if (personaBackup) endPersonaClearUndo();
+        });
+
         /* 페르소나 자동추천 */
         $('#se-persona-suggest').addEventListener('click', async () => {
             const button = $('#se-persona-suggest');
@@ -6379,6 +6494,9 @@
                 prompt.user,
                 '페르소나 추천',
                 (text, costInfo) => {
+                    /* 지운 뒤 새 추천이 왔으면 되돌리기는 끝낸다(새 결과를 덮어쓰지 않게). */
+                    if (personaBackup) endPersonaClearUndo();
+
                     /* 추천 결과는 항상 맨 위 1번 칸에 넣는다. */
                     featuredOn.checked = true;
                     featuredText.value = text;
