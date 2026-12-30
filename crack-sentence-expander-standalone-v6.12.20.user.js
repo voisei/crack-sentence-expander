@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 문장 부풀리기 (Gemini) · 풀기능 모바일 수정판
 // @namespace    https://crack.wrtn.ai
-// @version      6.26.0
+// @version      6.27.0
 // @author       me
 // @description  크랙 서버에서 최신 턴부터 거꾸로 정확히 불러오고, 채팅방별 장기기억(관계 변화·내 상태·할 일·있었던 일)을 자동 정리해 문장 부풀리기에 반영하는 경량판. Gemini 무료 키를 먼저 쓰고 한도를 다 쓰면 유료 키로 전환.
 // @match        https://crack.wrtn.ai/*
@@ -22,6 +22,15 @@
     'use strict';
 
     /*
+     * v6.27.0
+     * - 👤 NPC 프로필: 지금 상황에 맞는 NPC를 만들어 채팅방에 추가한다.
+     *   · 메인 화면 🧠 옆 👤 NPC ➕ 버튼(또는 ⚙️ 설정 → 👤 NPC 프로필)에서 원하는 정보를 적고
+     *     ✨ 버튼을 누르면, 최근 대화·장기기억·세계관을 읽어 이름·성격·말투·관계·등장 계기까지 채운다.
+     *     비워 두고 누르면 지금 장면에 어울리는 인물을 알아서 정한다. 직접 쓰는 칸도 ➕로 추가할 수 있다.
+     *   · 만든 NPC는 채팅방마다 따로 저장된다(최대 10명). 체크한 NPC만 늘리기에 들어간다.
+     *   · NPC가 직접 말하는 것은 전지적 + 👥 조연 대사일 때만. 그 밖에는 겉모습·행동으로만 나온다.
+     *   · 설정 동기화에서는 🧠 장기기억과 함께 "모든 채팅방" 항목으로 옮긴다.
+     *
      * v6.26.0
      * - 🧹 키워드 지우기 버튼: ⚙️ 설정 맨 위 추천 페르소나의 키워드 입력 칸을 한 번에 비운다.
      *   (추천 결과 · 이름은 건드리지 않는다.)
@@ -151,6 +160,8 @@
     const K_PERSONA_HINT = 'se_persona_hint';
     const K_STYLES = 'se_styles';
     const K_WORLDS = 'se_worlds';                /* 🌍 세계관 칸 */
+    const K_NPC_BASE = 'se_npc_v1';              /* 👤 NPC 프로필 칸 (채팅방별) */
+    const K_NPC_HINT = 'se_npc_hint';
 
     const K_NAME = 'se_name';
     const K_POV = 'se_pov';
@@ -283,6 +294,7 @@
     let lastCtxSaveSig = '';
     let memoryBusy = false;
     let refreshMemoryUI = null;
+    let refreshNpcUI = null;
 
     /* =========================
      * 공통 유틸
@@ -590,34 +602,81 @@
         );
     }
 
-    function getActivePersona() {
-        return getPersonaSlots()
+    /* 체크했고 내용이 있는 칸만 프롬프트용 글로 묶는다. */
+    function joinActiveSlots(slots) {
+        return slots
             .filter(item => item.on && item.text.trim())
             .map(item => {
                 const name = item.name.trim();
                 return (name ? '【' + name + '】\n' : '') + item.text.trim();
             })
             .join('\n\n');
+    }
+
+    function getActivePersona() {
+        return joinActiveSlots(getPersonaSlots());
     }
 
     function getActiveWorld() {
-        return getWorldSlots()
-            .filter(item => item.on && item.text.trim())
-            .map(item => {
-                const name = item.name.trim();
-                return (name ? '【' + name + '】\n' : '') + item.text.trim();
-            })
-            .join('\n\n');
+        return joinActiveSlots(getWorldSlots());
     }
 
     function getActiveStyle() {
-        return getStyleSlots()
-            .filter(item => item.on && item.text.trim())
-            .map(item => {
-                const name = item.name.trim();
-                return (name ? '【' + name + '】\n' : '') + item.text.trim();
-            })
-            .join('\n\n');
+        return joinActiveSlots(getStyleSlots());
+    }
+
+    /* =========================
+     * 👤 NPC 프로필 (채팅방별)
+     * 지금 장면에 맞춰 만든 인물이라, 다른 방에 섞이지 않게 방마다 따로 저장한다.
+     * ========================= */
+    function getStoryNpcKey() {
+        const storyId = getStoryId();
+        return storyId ? K_NPC_BASE + '::story:' + storyId : '';
+    }
+
+    /* 채팅방이 아직 없는 시작 화면에서는 작품 단위로 잠시 보관한다. */
+    function getNpcKey() {
+        const chatId = getCrackChatId();
+        if (chatId) return K_NPC_BASE + '::' + chatId;
+        return getStoryNpcKey() || K_NPC_BASE + '::' + getCurrentRoomKey();
+    }
+
+    function isNpcStorageKey(key) {
+        return String(key).startsWith(K_NPC_BASE + '::');
+    }
+
+    function getNpcSlots(key) {
+        return normalizeSlots(GM_getValue(key || getNpcKey(), null), 0);
+    }
+
+    function saveNpcSlots(key, slots) {
+        if (!key) return;
+
+        if (slots.length) {
+            GM_setValue(key, slots.map(item => ({ ...item })));
+        } else if (GM_getValue(key, null) !== null) {
+            /* NPC가 없는 방마다 빈 값이 쌓이지 않게 지운다. */
+            if (typeof GM_deleteValue === 'function') GM_deleteValue(key);
+            else GM_setValue(key, []);
+        }
+    }
+
+    /* 시작 화면에서 만든 NPC를, 그 작품으로 처음 들어간 채팅방으로 옮긴다. */
+    function adoptStoryNpcs() {
+        const storyKey = getStoryNpcKey();
+        const roomKey = getNpcKey();
+        if (!storyKey || storyKey === roomKey) return;
+        if (GM_getValue(roomKey, null) !== null) return;
+
+        const slots = getNpcSlots(storyKey);
+        if (!slots.length) return;
+
+        saveNpcSlots(roomKey, slots);
+        saveNpcSlots(storyKey, []);
+    }
+
+    function getActiveNpc() {
+        return joinActiveSlots(getNpcSlots());
     }
 
     /* =========================
@@ -2478,19 +2537,29 @@
         if (Array.isArray(data[K_WORLDS])) data[K_WORLDS] = compactSlots(data[K_WORLDS], 0);
 
         let rooms = 0;
+        let npcRooms = 0;
         if (opts.mem && typeof GM_listValues === 'function') {
             try {
-                (GM_listValues() || []).filter(isMemoryStorageKey).forEach(key => {
+                const keys = GM_listValues() || [];
+
+                keys.filter(isMemoryStorageKey).forEach(key => {
                     const mem = sanitizeMemory(GM_getValue(key, null));
                     if (isMemoryEmpty(mem)) return;
                     data[key] = mem;
                     rooms++;
                 });
+
+                keys.filter(isNpcStorageKey).forEach(key => {
+                    const slots = compactSlots(GM_getValue(key, null), 0);
+                    if (!slots.length) return;
+                    data[key] = slots;
+                    npcRooms++;
+                });
             } catch (_) {}
         }
 
         const code = await encodeSyncCode({ version: 2, app: 'crack-se', data });
-        return { code, rooms };
+        return { code, rooms, npcRooms };
     }
 
     function applySyncData(parsed) {
@@ -2501,6 +2570,7 @@
         const data = parsed.data;
         let settingsCount = 0;
         let rooms = 0;
+        let npcRooms = 0;
 
         SYNC_IMPORT_KEYS.forEach(key => {
             if (Object.prototype.hasOwnProperty.call(data, key)) {
@@ -2514,7 +2584,12 @@
             rooms++;
         });
 
-        return { settingsCount, rooms };
+        Object.keys(data).filter(isNpcStorageKey).forEach(key => {
+            GM_setValue(key, normalizeSlots(data[key], 0));
+            npcRooms++;
+        });
+
+        return { settingsCount, rooms, npcRooms };
     }
 
     /* =========================
@@ -2572,6 +2647,7 @@
         const length = GM_getValue(K_LENGTH, 'medium');
         const persona = getActivePersona();
         const world = getActiveWorld();
+        const npc = getActiveNpc();
         const style = getActiveStyle();
 
         const lines = [
@@ -2599,6 +2675,22 @@
             lines.push(persona);
             lines.push('- 기본 성격과 말투에 활용하되 최근 맥락과 충돌하면 최근 맥락을 우선한다.');
             lines.push('- 평소 옷차림이나 상태를 현재 사실처럼 억지로 되살리지 않는다.');
+        }
+
+        if (npc) {
+            lines.push('');
+            lines.push('[NPC 프로필 — 유저가 이 채팅방에 추가한 주변 인물]');
+            lines.push(npc);
+            lines.push('- 유저 캐릭터도 메인 상대 캐릭터도 아닌 별개의 인물이다. 서로 혼동하거나 합치지 않는다.');
+            lines.push('- [이번 유저 대사]나 [이번 유저 행동]에 이 인물이 나오면 반드시 장면에 등장시킨다.');
+            lines.push('- 입력에 나오지 않으면 지금 장소와 상황에 어울릴 때만 자연스럽게 등장시키거나 스치듯 언급한다. 어울리지 않으면 쓰지 않고, 한 번에 여러 명을 몰아넣지 않는다.');
+            lines.push('- 성격·말투·호칭·관계는 프로필을 따르되, 프로필을 설명하듯 늘어놓지 않고 행동과 분위기로 드러낸다.');
+            lines.push('- 프로필의 등장 계기는 대화 기록에 아직 나오지 않은 인물이 처음 등장할 때만 참고한다. 이미 나온 인물은 최근 대화의 상태를 우선한다.');
+            lines.push(omniNpc
+                ? '- 이 인물의 대사는 [시점] 규칙의 조연·NPC 대사 범위 안에서 쓴다.'
+                : omni
+                    ? '- 이 인물의 대사는 쓰지 않고 표정·몸짓·반응으로만 그린다.'
+                    : '- 이 인물의 대사와 속마음은 쓰지 않는다. 유저 캐릭터가 보고 느끼는 범위에서 겉모습·몸짓·행동만 짧게 그린다.');
         }
 
         if (style) {
@@ -2736,14 +2828,19 @@
 
             if (omniNpc) {
                 lines.push('- [허용] 조연·NPC의 대사를 장면 전체에서 1~3마디까지 쓴다. 각 대사는 짧게, 지금 벌어지는 일에 대한 자연스러운 반응·끼어들기·수군거림·안내 정도로만 쓴다.');
-                lines.push('- 조연·NPC는 대화 기록이나 직전 장면에 이미 나왔거나, 그 장소에 당연히 있을 법한 인물만 쓴다. 기록에 나온 인물은 그 말투·호칭·유저 캐릭터와의 관계를 그대로 따른다.');
+                lines.push('- 조연·NPC는 대화 기록이나 직전 장면에 이미 나왔거나, ' +
+                    (npc ? '[NPC 프로필]에 있거나, ' : '') +
+                    '그 장소에 당연히 있을 법한 인물만 쓴다. 기록에 나온 인물은 그 말투·호칭·유저 캐릭터와의 관계를 그대로 따른다.');
                 lines.push('- 조연·NPC의 대사도 큰따옴표로 감싸고, 누가 한 말인지 바로 앞이나 뒤의 지문으로 분명히 알 수 있게 한다. 메인 상대 캐릭터의 대사와 섞이지 않게 한다.');
                 lines.push('- [금지] 조연·NPC가 줄거리를 바꾸는 결정, 새 비밀·새 정보 폭로, 새 사건을 일으키는 것. 조연은 장면에 생기를 더하는 역할에 머문다.');
-                lines.push('- [금지] 이름과 설정을 가진 새 주요 인물을 지어내는 것. 이름 없는 단역(점원, 행인 등)은 장소에 자연스러울 때만 쓴다.');
+                lines.push('- [금지] 이름과 설정을 가진 새 주요 인물을 지어내는 것. ' +
+                    (npc ? '[NPC 프로필]의 인물은 지어낸 인물이 아니므로 써도 된다. ' : '') +
+                    '이름 없는 단역(점원, 행인 등)은 장소에 자연스러울 때만 쓴다.');
                 lines.push('- [금지] 큰 사건, 장면 전환, 시간 건너뛰기.');
             } else {
                 lines.push('- [금지] 조연·NPC의 대사를 쓰지 않는다. 주변 인물은 겉으로 보이는 반응과 분위기로만 그린다.');
-                lines.push('- [금지] 새 인물 등장, 큰 사건, 장면 전환, 시간 건너뛰기.');
+                lines.push('- [금지] ' + (npc ? '[NPC 프로필]에 없는 ' : '') +
+                    '새 인물 등장, 큰 사건, 장면 전환, 시간 건너뛰기.');
             }
 
             lines.push('- 마지막 문단은 상대 캐릭터가 이어서 반응할 여지를 남긴 채 끝낸다.');
@@ -2897,6 +2994,96 @@
         ].join('\n');
 
         return { system, user };
+    }
+
+    /* data: { hint, storyDetail, context, scene, memoryBlock, existing } */
+    function buildNpcPrompt(data) {
+        const name = String(GM_getValue(K_NAME, '') || '').trim();
+
+        const system = [
+            '너는 롤플레이 캐릭터 채팅에 추가할 NPC(주변 인물)의 프로필을 만드는 설정 보조다.',
+            '최근 대화와 지금 장면을 읽고, 이 장면이나 바로 다음 장면에 자연스럽게 등장할 수 있는 인물을 만든다.',
+            '',
+            '[유저가 적은 정보]',
+            '- 유저가 적은 이름·성별·직업·성격·관계는 바꾸거나 빼지 않고 모두 반영한다. 비어 있는 부분만 맥락에 맞게 채운다.',
+            '- 유저가 아무것도 적지 않았으면 지금 장소와 사건에 가장 필요하거나 어울리는 인물을 하나 정한다.',
+            '- 유저가 대화에 이미 나온 인물을 적었으면 새로 지어내지 말고, 기록에 나온 모습에 맞춰 그 인물의 프로필을 정리한다.',
+            '- 한 명만 만든다. 유저가 여러 명을 적었을 때만 그 인원만큼 같은 형식으로 이어서 쓴다.',
+            '',
+            '[맥락 맞추기]',
+            '- 세계관·시대상·장소·말투·이름 짓는 방식을 이 이야기에 맞춘다.',
+            '- 유저 캐릭터, 메인 상대 캐릭터, 이미 추가된 NPC와 이름·역할이 겹치지 않게 한다.',
+            '- 조연에 맞는 비중으로 만든다. 유저가 적지 않은 출생의 비밀, 숨은 정체, 줄거리를 뒤집는 설정은 넣지 않는다.',
+            '- 유저 캐릭터와 메인 상대 캐릭터의 감정·과거·결정을 새로 확정하지 않는다.',
+            '- 장기기억의 관계와 현재 상태를 지금 시점의 사실로 본다.',
+            '',
+            '[출력 형식]',
+            '# NPC 이름',
+            '## 기본 정보',
+            '(나이대, 성별, 직업·역할, 눈에 띄는 겉모습)',
+            '## 성격',
+            '## 말투',
+            '(말버릇과 호칭, 예시 대사 2개)',
+            '## 관계',
+            '(유저 캐릭터와의 관계, 메인 상대 캐릭터와의 관계)',
+            '## 등장 계기',
+            '(지금 장면에 어떻게 끼어들 수 있는지 1~2문장)',
+            '- 괄호 안 설명은 출력하지 않는다. 각 항목은 짧은 문장이나 - 불릿으로 쓴다.',
+            '- 한 명당 700자 안팎으로 쓴다. 매번 참고 자료로 쓰이므로 군더더기를 넣지 않는다.',
+            '- 한국어로 쓴다. 코드블록, 표, 머리말, 설명은 쓰지 않는다.'
+        ].join('\n');
+
+        const user = [
+            '[유저가 적은 NPC 정보]',
+            data.hint.trim() || '(없음 · 상황에 맞게 알아서)',
+            '',
+            '[세계관 · 유저가 적어 둔 배경 설정]',
+            getActiveWorld() || '(없음)',
+            '',
+            '[제작자 설정 / 상세 설명]',
+            data.storyDetail.trim() || '(읽은 설정 없음)',
+            '',
+            '[유저 캐릭터' + (name ? ' · 이름: ' + name : '') + ']',
+            getActivePersona() || '(없음)',
+            '',
+            '[이미 추가된 NPC]',
+            data.existing.trim() || '(없음)',
+            '',
+            '[장기기억 — 관계·상태 변화]',
+            data.memoryBlock || '(없음)',
+            '',
+            '[최근 채팅 맥락 — 위가 과거, 아래가 최신]',
+            data.context.length
+                ? data.context.map(item => '· ' + item).join('\n')
+                : '(없음)',
+            '',
+            '[지금 장면]',
+            data.scene.trim() || '(최근 채팅 맥락의 마지막 부분을 지금 장면으로 본다)',
+            '',
+            '위 자료를 바탕으로 NPC 칸에 바로 넣을 완성형 프로필만 출력해줘.'
+        ].join('\n');
+
+        return { system, user };
+    }
+
+    /* 만들어진 프로필에서 "# 이름"을 찾아 칸 이름으로 쓴다. */
+    function parseNpcProfile(text) {
+        const body = String(text || '')
+            .trim()
+            .replace(/^```[a-z]*\s*/i, '')
+            .replace(/\s*```$/, '')
+            .trim();
+
+        const names = Array.from(body.matchAll(/^#\s+(.+)$/gm))
+            .map(match => cleanMemText(
+                match[1]
+                    .replace(/[*_#]/g, '')
+                    .replace(/^\s*(?:NPC\s*)?이름\s*[:：]\s*/i, ''),
+                40
+            ))
+            .filter(Boolean);
+
+        return { name: names.join(', '), text: body };
     }
 
     /* =========================
@@ -4510,7 +4697,7 @@
         }
 
         #se-go:disabled,
-        #se-persona-suggest:disabled,
+        .se-primary-btn:disabled,
         #se-fetch:disabled {
             opacity: .6;
             cursor: default;
@@ -4519,6 +4706,7 @@
         #se-status,
         #se-fetch-status,
         #se-persona-status,
+        #se-npc-status,
         #se-ctx-status,
         #se-mem-meta,
         #se-mem-status,
@@ -4656,13 +4844,15 @@
             background: rgba(108,123,255,.08);
         }
 
-        #se-persona-featured-head {
+        #se-persona-featured-head,
+        .se-hint-head {
             display: flex;
             align-items: center;
             gap: 6px;
         }
 
-        #se-persona-featured-title {
+        #se-persona-featured-title,
+        .se-hint-title {
             flex: 1 1 auto;
             min-width: 0;
             color: #fff;
@@ -4671,7 +4861,7 @@
         }
 
         /* 🧹 키워드 지우기: 제목 오른쪽에 작게 */
-        #se-persona-clear {
+        .se-hint-clear {
             flex: 0 0 auto;
             min-height: 32px;
             padding: 5px 10px;
@@ -4685,7 +4875,7 @@
             cursor: pointer;
         }
 
-        #se-persona-clear.undo {
+        .se-hint-clear.undo {
             border-color: #3b5b4c;
             background: #1d2a24;
             color: #b3ffd6;
@@ -4737,7 +4927,8 @@
             line-height: 1.55;
         }
 
-        #se-persona-hint {
+        #se-persona-hint,
+        #se-npc-hint {
             min-height: 64px !important;
         }
 
@@ -4750,7 +4941,7 @@
             line-height: 1.55;
         }
 
-        #se-persona-suggest {
+        .se-primary-btn {
             flex: none;
             width: 100%;
             min-height: 42px;
@@ -4912,8 +5103,29 @@
             max-height: 120px !important;
         }
 
+        /* 🧠 장기기억 · 👤 NPC 버튼을 한 줄에 */
+        #se-chip-row {
+            display: flex;
+            gap: 6px;
+        }
+
+        #se-npc-chip {
+            flex: 0 0 auto;
+            min-height: 30px;
+            padding: 6px 10px;
+            border: 1px solid rgba(255,196,107,.4);
+            border-radius: 9px;
+            background: rgba(255,196,107,.09);
+            color: #ffe6bf;
+            font-size: 11px;
+            font-weight: 700;
+            white-space: nowrap;
+            cursor: pointer;
+        }
+
         #se-mem-chip {
-            width: 100%;
+            flex: 1 1 0;
+            min-width: 0;
             min-height: 30px;
             padding: 6px 9px;
             border: 1px solid rgba(95,208,195,.35);
@@ -5116,14 +5328,17 @@
         panel.id = PANEL_ID;
         panel.innerHTML = `
             <div id="se-head">
-                <span id="se-title">✨ 문장 부풀리기 · v6.26.0</span>
+                <span id="se-title">✨ 문장 부풀리기 · v6.27.0</span>
                 <button id="se-gear" type="button" title="설정">⚙️</button>
                 <button id="se-close" type="button" title="닫기">✕</button>
             </div>
 
             <div id="se-body">
                 <div id="se-cost-top">아직 계산된 사용량이 없어요.</div>
-                <button id="se-mem-chip" type="button">🧠 장기기억 불러오는 중…</button>
+                <div id="se-chip-row">
+                    <button id="se-mem-chip" type="button">🧠 장기기억 불러오는 중…</button>
+                    <button id="se-npc-chip" type="button" title="지금 상황에 맞는 NPC를 추가해요">👤 NPC ➕</button>
+                </div>
                 <label class="se-check-row" for="se-mem-use">
                     <input type="checkbox" id="se-mem-use">
                     <span>🧠 장기기억 적용</span>
@@ -5192,6 +5407,7 @@
                         <div id="se-persona-featured-title">🎭 추천 페르소나 · 맨 위 고정</div>
                         <button
                             id="se-persona-clear"
+                            class="se-hint-clear"
                             type="button"
                             title="추천 키워드 칸을 한 번에 비워요"
                         >🧹 키워드 지우기</button>
@@ -5204,7 +5420,7 @@
 
                     <button
                         id="se-persona-suggest"
-                        class="se-secondary"
+                        class="se-secondary se-primary-btn"
                         type="button"
                     >✨ 현재 설정으로 페르소나 추천</button>
 
@@ -5344,6 +5560,40 @@
                     </div>
                 </details>
 
+                <details class="se-section" id="se-npc-section">
+                    <summary><span>👤 NPC 프로필 (이 채팅방) <span class="se-count" id="se-npc-count"></span></span></summary>
+                    <div class="se-section-body">
+                        <div class="se-label">원하는 NPC 정보를 아는 만큼만 적으면, 최근 대화를 읽고 지금 상황에 맞게 나머지를 채워서 추가해요.</div>
+
+                        <div class="se-hint-head">
+                            <div class="se-hint-title">만들고 싶은 NPC</div>
+                            <button
+                                id="se-npc-clear"
+                                class="se-hint-clear"
+                                type="button"
+                                title="NPC 정보 칸을 한 번에 비워요"
+                            >🧹 지우기</button>
+                        </div>
+
+                        <textarea
+                            id="se-npc-hint"
+                            placeholder="예: 여자 형사, 유저의 옛 친구, 능글맞음 (비워 두면 상황에 맞게 알아서 만들어요)"
+                        ></textarea>
+
+                        <button
+                            id="se-npc-make"
+                            class="se-secondary se-primary-btn"
+                            type="button"
+                        >✨ 지금 상황에 맞는 NPC 추가</button>
+
+                        <div id="se-npc-status"></div>
+
+                        <div class="se-label">체크한 NPC만 늘리기에 들어가요. ➖로 빼고, 내용은 직접 고쳐도 돼요. NPC가 말까지 하게 하려면 전지적 + 👥 조연 대사를 켜세요.</div>
+                        <div class="se-slot-list" id="se-npc-list"></div>
+                        <button type="button" class="se-add-btn" id="se-npc-add">➕ NPC 칸 추가</button>
+                    </div>
+                </details>
+
                 <details class="se-section" id="se-persona-section">
                     <summary><span>🎭 추가 페르소나 <span class="se-count" id="se-persona-count"></span></span></summary>
                     <div class="se-section-body">
@@ -5432,7 +5682,7 @@
                         </label>
                         <label class="se-check-row" for="se-sync-mem">
                             <input type="checkbox" id="se-sync-mem">
-                            <span>🧠 장기기억 (모든 채팅방)</span>
+                            <span>🧠 장기기억 · 👤 NPC (모든 채팅방)</span>
                             <span class="se-check-sub">코드가 가장 길어지는 부분이에요. 필요할 때만 켜세요.</span>
                         </label>
                         <label class="se-check-row" for="se-sync-cost">
@@ -5712,6 +5962,8 @@
 
         const personaHint = $('#se-persona-hint');
         const personaStatus = $('#se-persona-status');
+        const npcHint = $('#se-npc-hint');
+        const npcStatus = $('#se-npc-status');
 
         const ctxOn = $('#se-ctx-on');
         const ctxN = $('#se-ctx-n');
@@ -5771,12 +6023,19 @@
         const styleList = $('#se-style-list');
         const worldSection = $('#se-world-section');
         const worldList = $('#se-world-list');
+        const npcSection = $('#se-npc-section');
+        const npcList = $('#se-npc-list');
+        const npcChip = $('#se-npc-chip');
 
         const slotState = {
             persona: getPersonaSlots(),
             style: getStyleSlots(),
-            world: getWorldSlots()
+            world: getWorldSlots(),
+            npc: []                             /* syncNpcRoom()이 채팅방에 맞춰 채운다 */
         };
+
+        let npcRoomKey = '';                    /* 지금 칸에 보이는 NPC가 저장된 방 */
+        let npcBusy = false;
 
         const SLOT_INFO = {
             persona: {
@@ -5799,8 +6058,17 @@
                 list: worldList,
                 add: $('#se-world-add'),
                 count: $('#se-world-count')
+            },
+            npc: {
+                label: 'NPC',
+                start: 0,
+                list: npcList,
+                add: $('#se-npc-add'),
+                count: $('#se-npc-count')
             }
         };
+
+        const SLOT_TYPES = Object.keys(SLOT_INFO);
 
         let slotSaveTimer = null;
 
@@ -5825,6 +6093,7 @@
             GM_setValue(K_PERSONAS, slotState.persona.map(item => ({ ...item })));
             GM_setValue(K_STYLES, slotState.style.map(item => ({ ...item })));
             GM_setValue(K_WORLDS, slotState.world.map(item => ({ ...item })));
+            saveNpcSlots(npcRoomKey, slotState.npc);
             updateSlotCounts();
         }
 
@@ -5834,12 +6103,18 @@
             slotSaveTimer = setTimeout(saveSlots, 600);
         }
 
+        /* NPC를 만드는 중이면 결과가 들어갈 자리 하나를 비워 둔다. */
+        function slotsFull(type) {
+            const reserved = type === 'npc' && npcBusy ? 1 : 0;
+            return slotState[type].length + reserved >= SLOT_MAX;
+        }
+
         function updateSlotCounts() {
-            ['persona', 'style', 'world'].forEach(type => {
+            SLOT_TYPES.forEach(type => {
                 const info = SLOT_INFO[type];
                 const items = slotState[type].slice(info.start);
                 const applied = items.filter(item => item.on && item.text.trim()).length;
-                const full = slotState[type].length >= SLOT_MAX;
+                const full = slotsFull(type);
 
                 info.count.textContent = items.length
                     ? '· 적용 ' + applied + ' / ' + items.length + '칸'
@@ -5849,6 +6124,12 @@
                 info.add.textContent = full
                     ? '칸은 ' + (SLOT_MAX - info.start) + '개까지 만들 수 있어요'
                     : '➕ ' + info.label + ' 칸 추가';
+
+                if (type === 'npc') {
+                    npcChip.textContent = npcBusy
+                        ? '👤 만드는 중…'
+                        : '👤 NPC ' + (applied ? applied + '명 ' : '') + '➕';
+                }
             });
         }
 
@@ -5923,7 +6204,7 @@
 
         function addSlot(type) {
             const info = SLOT_INFO[type];
-            if (slotState[type].length >= SLOT_MAX) return;
+            if (slotsFull(type)) return;
 
             slotState[type].push({ on: true, name: '', text: '' });
             renderSlotList(type);
@@ -5992,19 +6273,23 @@
             });
         }
 
-        /* 문체 · 세계관 칸 중 지금 펼쳐져 있는 쪽만 높이를 맞춘다. */
+        /* 문체 · 세계관 · NPC 칸 중 지금 펼쳐져 있는 쪽만 높이를 맞춘다. */
         function fitAllStyleBoxes() {
             if (!settings.classList.contains('show')) return;
 
             requestAnimationFrame(() => {
-                [[styleSection, styleList], [worldSection, worldList]].forEach(pair => {
+                [
+                    [styleSection, styleList],
+                    [worldSection, worldList],
+                    [npcSection, npcList]
+                ].forEach(pair => {
                     if (!pair[0] || !pair[0].open) return;
                     pair[1].querySelectorAll('textarea.se-style-box').forEach(fitStyleBox);
                 });
             });
         }
 
-        ['persona', 'style', 'world'].forEach(type => {
+        SLOT_TYPES.forEach(type => {
             const info = SLOT_INFO[type];
 
             info.list.addEventListener('input', event => {
@@ -6043,7 +6328,7 @@
             info.add.addEventListener('click', () => addSlot(type));
         });
 
-        [styleList, worldList].forEach(list => {
+        [styleList, worldList, npcList].forEach(list => {
             list.addEventListener('focusin', event => {
                 const target = event.target;
                 if (target && target.classList && target.classList.contains('se-style-box')) {
@@ -6052,7 +6337,7 @@
             });
         });
 
-        [styleSection, worldSection].forEach(section => {
+        [styleSection, worldSection, npcSection].forEach(section => {
             if (!section) return;
             section.addEventListener('toggle', () => {
                 if (section.open) fitAllStyleBoxes();
@@ -6070,6 +6355,23 @@
         renderSlotList('persona');
         renderSlotList('style');
         renderSlotList('world');
+
+        /* 채팅방이 바뀌었으면 그 방의 NPC로 칸을 갈아 끼운다. */
+        function syncNpcRoom() {
+            const key = getNpcKey();
+            if (key === npcRoomKey) return;
+
+            /* 쓰던 내용은 원래 방에 먼저 저장한다. */
+            if (slotSaveTimer) saveSlots();
+
+            adoptStoryNpcs();
+            npcRoomKey = key;
+            slotState.npc = getNpcSlots(key);
+            renderSlotList('npc');
+        }
+
+        refreshNpcUI = syncNpcRoom;
+        syncNpcRoom();
 
         /* 다른 앱으로 넘어가거나 탭을 닫을 때 안 저장된 내용이 있으면 바로 저장한다. */
         document.addEventListener('visibilitychange', () => {
@@ -6172,6 +6474,7 @@
         freeKeyInput.value = GM_getValue(K_APIKEY_FREE, '');
         nameInput.value = GM_getValue(K_NAME, '');
         personaHint.value = GM_getValue(K_PERSONA_HINT, '');
+        npcHint.value = GM_getValue(K_NPC_HINT, '');
 
         ctxOn.checked = true;
         ctxOn.disabled = true;
@@ -6286,6 +6589,7 @@
             saveKeys();
             GM_setValue(K_NAME, nameInput.value.trim());
             GM_setValue(K_PERSONA_HINT, personaHint.value.trim());
+            GM_setValue(K_NPC_HINT, npcHint.value.trim());
             GM_setValue(K_CTX_ON, true);
             GM_setValue(
                 K_CTX_N,
@@ -6366,63 +6670,65 @@
         });
 
         /* =========================
-         * 🧹 키워드 지우기 (추천 키워드 입력 칸만)
+         * 🧹 입력 칸 지우기 (추천 키워드 · NPC 정보)
          * 지운 직후 6초 동안은 같은 버튼이 ↩️ 되돌리기가 된다.
          * ========================= */
-        const personaClearButton = $('#se-persona-clear');
-        const PERSONA_CLEAR_LABEL = '🧹 키워드 지우기';
-        const PERSONA_CLEARED_TEXT =
-            '🧹 키워드 칸을 비웠어요. 잘못 눌렀으면 ↩️ 되돌리기를 누르면 돼요.';
-        let personaHintBackup = null;
-        let personaUndoTimer = null;
+        function wireHintClear(button, input, storageKey, statusEl, subject) {
+            const label = button.textContent;
+            const clearedText =
+                '🧹 ' + subject + ' 칸을 비웠어요. 잘못 눌렀으면 ↩️ 되돌리기를 누르면 돼요.';
+            let backup = null;
+            let undoTimer = null;
 
-        function endPersonaClearUndo() {
-            if (personaUndoTimer) {
-                clearTimeout(personaUndoTimer);
-                personaUndoTimer = null;
-            }
-            personaHintBackup = null;
-            personaClearButton.textContent = PERSONA_CLEAR_LABEL;
-            personaClearButton.classList.remove('undo');
+            function endUndo() {
+                if (undoTimer) {
+                    clearTimeout(undoTimer);
+                    undoTimer = null;
+                }
+                backup = null;
+                button.textContent = label;
+                button.classList.remove('undo');
 
-            /* 되돌릴 수 없게 된 뒤에는 "되돌리기를 누르면 돼요" 안내를 남겨 두지 않는다. */
-            if (personaStatus.textContent === PERSONA_CLEARED_TEXT) {
-                setInfo(personaStatus, '', false);
+                /* 되돌릴 수 없게 된 뒤에는 "되돌리기를 누르면 돼요" 안내를 남겨 두지 않는다. */
+                if (statusEl.textContent === clearedText) setInfo(statusEl, '', false);
             }
+
+            /* 칸에 값을 넣고 바로 저장한다(새로고침해도 지운/되돌린 상태 그대로). */
+            function write(text) {
+                input.value = text;
+                GM_setValue(storageKey, text.trim());
+            }
+
+            button.addEventListener('click', () => {
+                if (backup !== null) {
+                    write(backup);
+                    endUndo();
+                    setInfo(statusEl, '↩️ 지운 글을 되돌렸어요.', false);
+                    return;
+                }
+
+                if (!input.value) {
+                    setInfo(statusEl, '지울 글이 없어요 🙂', false);
+                    return;
+                }
+
+                backup = input.value;
+                write('');
+
+                button.textContent = '↩️ 되돌리기';
+                button.classList.add('undo');
+                undoTimer = setTimeout(endUndo, 6000);
+                setInfo(statusEl, clearedText, false);
+            });
+
+            /* 지운 뒤 새로 쓰기 시작하면 되돌리기는 끝낸다(새 글을 덮어쓰지 않게). */
+            input.addEventListener('input', () => {
+                if (backup !== null) endUndo();
+            });
         }
 
-        /* 칸에 값을 넣고 바로 저장한다(새로고침해도 지운/되돌린 상태 그대로). */
-        function writePersonaHint(text) {
-            personaHint.value = text;
-            GM_setValue(K_PERSONA_HINT, text.trim());
-        }
-
-        personaClearButton.addEventListener('click', () => {
-            if (personaHintBackup !== null) {
-                writePersonaHint(personaHintBackup);
-                endPersonaClearUndo();
-                setInfo(personaStatus, '↩️ 지운 키워드를 되돌렸어요.', false);
-                return;
-            }
-
-            if (!personaHint.value) {
-                setInfo(personaStatus, '지울 글이 없어요 🙂', false);
-                return;
-            }
-
-            personaHintBackup = personaHint.value;
-            writePersonaHint('');
-
-            personaClearButton.textContent = '↩️ 되돌리기';
-            personaClearButton.classList.add('undo');
-            personaUndoTimer = setTimeout(endPersonaClearUndo, 6000);
-            setInfo(personaStatus, PERSONA_CLEARED_TEXT, false);
-        });
-
-        /* 지운 뒤 새로 쓰기 시작하면 되돌리기는 끝낸다(새 글을 덮어쓰지 않게). */
-        personaHint.addEventListener('input', () => {
-            if (personaHintBackup !== null) endPersonaClearUndo();
-        });
+        wireHintClear($('#se-persona-clear'), personaHint, K_PERSONA_HINT, personaStatus, '키워드');
+        wireHintClear($('#se-npc-clear'), npcHint, K_NPC_HINT, npcStatus, 'NPC 정보');
 
         /* 페르소나 자동추천 */
         $('#se-persona-suggest').addEventListener('click', async () => {
@@ -6522,6 +6828,156 @@
                     if (info && info.cost) refreshCost(info.cost);
                     setInfo(personaStatus, error, !(info && info.guardCancelled));
                 }
+            );
+        });
+
+        /* =========================
+         * 👤 지금 상황에 맞는 NPC 추가
+         * ========================= */
+        const npcMakeButton = $('#se-npc-make');
+
+        npcChip.addEventListener('click', () => {
+            syncNpcRoom();
+            settings.classList.add('show');
+            body.classList.add('hide');
+            npcSection.open = true;
+            fitAllStyleBoxes();
+
+            requestAnimationFrame(() => {
+                if (npcSection.scrollIntoView) npcSection.scrollIntoView({ block: 'start' });
+                if (!isSoftKeyboardOpen()) clampElementToViewport(panel, null, true);
+            });
+        });
+
+        function setNpcBusy(on) {
+            npcBusy = on;
+            npcMakeButton.disabled = on;
+            updateSlotCounts();
+        }
+
+        /* roomKey: 만들기를 누른 방. 만드는 동안 다른 방으로 옮겼어도 원래 방에 넣는다. */
+        function addGeneratedNpc(roomKey, profile) {
+            syncNpcRoom();
+
+            /* 시작 화면에서 만드는 동안 그 작품의 채팅방으로 들어왔으면 지금 방에 넣는다. */
+            const target = roomKey === getStoryNpcKey() ? npcRoomKey : roomKey;
+            const slot = { on: true, name: profile.name, text: profile.text };
+
+            if (target !== npcRoomKey) {
+                saveNpcSlots(target, [...getNpcSlots(target), slot]);
+                return false;
+            }
+
+            slotState.npc.push(slot);
+            renderSlotList('npc');
+            saveSlots();
+
+            requestAnimationFrame(() => {
+                const added = npcList.lastElementChild;
+                if (added && added.offsetParent && added.scrollIntoView) {
+                    added.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+                }
+            });
+            return true;
+        }
+
+        npcMakeButton.addEventListener('click', async () => {
+            if (npcBusy) return;
+            syncNpcRoom();
+
+            if (slotsFull('npc')) {
+                setInfo(npcStatus, 'NPC 칸이 꽉 찼어요. 안 쓰는 NPC를 ➖로 뺀 뒤 다시 눌러 주세요.', true);
+                return;
+            }
+
+            const roomKey = npcRoomKey;
+            const hint = npcHint.value.trim();
+
+            saveKeys();
+            GM_setValue(K_MODEL, modelSelect.value);
+            GM_setValue(K_NPC_HINT, hint);
+            saveSlots();
+
+            setNpcBusy(true);
+            setInfo(npcStatus, '최근 대화를 불러오는 중… 📥', false);
+
+            const storyDetail = collectStoryDetail();
+            let loaded = null;
+
+            try {
+                loaded = await loadRecentChat(
+                    clamp(parseInt(ctxN.value, 10) || 10, 6, 20)
+                );
+            } catch (_) {}
+
+            if (getNpcKey() !== roomKey) {
+                setNpcBusy(false);
+                setInfo(npcStatus, '채팅방이 바뀌어서 멈췄어요. 다시 눌러 주세요.', true);
+                return;
+            }
+
+            const context = loaded ? loaded.context : [];
+            const scene = String(loaded && loaded.snapshot && loaded.snapshot.text || '');
+
+            /* 상황을 못 읽으면 엉뚱한 NPC가 나오므로 크레딧을 쓰기 전에 멈춘다. */
+            if (!context.length && !scene && !storyDetail) {
+                setNpcBusy(false);
+                setInfo(
+                    npcStatus,
+                    '지금 상황을 읽지 못했어요. 채팅방 안에서 다시 눌러 주세요.\n' +
+                        '직접 쓰려면 아래 ➕ NPC 칸 추가를 누르면 돼요.',
+                    true
+                );
+                return;
+            }
+
+            const prompt = buildNpcPrompt({
+                hint,
+                storyDetail,
+                context,
+                /* 최근 대화에 이미 들어 있으면 같은 글을 두 번 보내지 않는다. */
+                scene: context.some(item => item.includes(scene)) ? '' : scene,
+                memoryBlock: memoryApplyOn() ? memoryToPrompt(getMemory(), scene) : '',
+                existing: slotState.npc
+                    .filter(item => item.text.trim())
+                    .map(item => '· ' + (item.name.trim() || '이름 없음') + ': ' +
+                        cleanMemText(item.text, 200))
+                    .join('\n')
+            });
+
+            setInfo(npcStatus, '지금 상황에 맞는 NPC를 만드는 중… 👤', false);
+
+            requestGemini(
+                prompt.system,
+                prompt.user,
+                'NPC 추가',
+                (text, costInfo) => {
+                    const profile = parseNpcProfile(text);
+                    const shown = addGeneratedNpc(roomKey, profile);
+
+                    setNpcBusy(false);
+                    refreshCost(costInfo);
+
+                    const message =
+                        '👤 ' + (profile.name || 'NPC') + ' 추가했어요 ✅' +
+                        (shown ? '' : ' (만들기를 눌렀던 채팅방에 넣어 뒀어요)');
+
+                    setInfo(
+                        npcStatus,
+                        message + (costInfo ? '\n' + costInfo.message : ''),
+                        false
+                    );
+                    if (!settings.classList.contains('show')) flash(message);
+                },
+                (error, info) => {
+                    setNpcBusy(false);
+                    if (info && info.cost) refreshCost(info.cost);
+                    setInfo(npcStatus, error, !(info && info.guardCancelled));
+                    if (!settings.classList.contains('show')) {
+                        flash('👤 NPC를 만들지 못했어요: ' + error, true);
+                    }
+                },
+                { onNotice: message => setInfo(npcStatus, message, false) }
             );
         });
 
@@ -6686,7 +7142,8 @@
         function describeCode(result) {
             return result.code.length.toLocaleString('ko-KR') + '자' +
                 (result.code.startsWith('CSE2:') ? ' · 압축됨' : '') +
-                (result.rooms ? ' · 장기기억 ' + result.rooms + '개 방 포함' : '');
+                (result.rooms ? ' · 장기기억 ' + result.rooms + '개 방 포함' : '') +
+                (result.npcRooms ? ' · NPC ' + result.npcRooms + '개 방 포함' : '');
         }
 
         exportButton.addEventListener('click', async () => {
@@ -6787,6 +7244,7 @@
                     (sourceLabel ? sourceLabel + ' ' : '') +
                         '설정 ' + result.settingsCount + '개' +
                         (result.rooms ? ' · 장기기억 ' + result.rooms + '개 방' : '') +
+                        (result.npcRooms ? ' · NPC ' + result.npcRooms + '개 방' : '') +
                         '을 가져왔어요 ✅\n잠시 후 새로고침할게요…',
                     false
                 );
@@ -7336,6 +7794,8 @@
             }
             runBusy = true;
 
+            /* 방을 막 옮긴 직후라도 지금 방의 NPC가 들어가게 한다. */
+            syncNpcRoom();
             saveKeys();
             GM_setValue(K_MODEL, modelSelect.value);
             saveSlots();
@@ -7883,6 +8343,7 @@
                 scheduleStoryBootstrap(1500);
                 setTimeout(() => {
                     if (typeof refreshMemoryUI === 'function') refreshMemoryUI();
+                    if (typeof refreshNpcUI === 'function') refreshNpcUI();
                 }, 400);
                 setTimeout(() => {
                     const panel = document.getElementById(PANEL_ID);
