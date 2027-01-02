@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         크랙 문장 부풀리기 (Gemini) · 풀기능 모바일 수정판
 // @namespace    https://crack.wrtn.ai
-// @version      6.27.0
+// @version      6.28.0
 // @author       me
 // @description  크랙 서버에서 최신 턴부터 거꾸로 정확히 불러오고, 채팅방별 장기기억(관계 변화·내 상태·할 일·있었던 일)을 자동 정리해 문장 부풀리기에 반영하는 경량판. Gemini 무료 키를 먼저 쓰고 한도를 다 쓰면 유료 키로 전환.
 // @match        https://crack.wrtn.ai/*
@@ -22,6 +22,12 @@
     'use strict';
 
     /*
+     * v6.28.0
+     * - 📏 결과는 무조건 2000자 미만: 길이·문체 규칙·다시 뽑기 피드백과 상관없이 공백까지 세어 1999자 이하로 나온다.
+     *   · 처음부터 2000자 미만으로 쓰게 하고, 그래도 넘으면 한 번 줄여 달라고 한 번 더 요청한다(넘었을 때만).
+     *   · 그래도 넘거나 요청이 실패하면 문장이 끝나는 자리에서 잘라 맞춘다.
+     *   · 👤 NPC 프로필도 2000자 미만으로 맞춘다(추가 요청 없이 넘치는 뒷줄만 뺀다).
+     *
      * v6.27.0
      * - 👤 NPC 프로필: 지금 상황에 맞는 NPC를 만들어 채팅방에 추가한다.
      *   · 메인 화면 🧠 옆 👤 NPC ➕ 버튼(또는 ⚙️ 설정 → 👤 NPC 프로필)에서 원하는 정보를 적고
@@ -195,6 +201,7 @@
     const K_SPLIT_ON = 'se_split_on';
     const K_SPLIT_MAX = 'se_split_max';
     const SPLIT_DEFAULT_MAX = 2000;              /* 한 번에 보낼 수 있는 글자 수 */
+    const OUTPUT_MAX = 1999;                     /* 부풀린 글·NPC 프로필은 무조건 2000자 미만 */
     const SPLIT_LIMIT_MIN = 200;
     const SPLIT_LIMIT_MAX = 20000;
     const SPLIT_POLL_MS = 700;                   /* 답장이 끝났는지 살피는 간격 */
@@ -284,7 +291,7 @@
         },
         long: {
             label: '길게',
-            guide: '풍부한 문학적 묘사와 내면 묘사를 충분히 펼쳐 길게.'
+            guide: '풍부한 문학적 묘사와 내면 묘사를 충분히 펼쳐 길게. 단, 1,600자 안팎에서 마무리한다.'
         }
     };
 
@@ -1658,6 +1665,76 @@
     }
 
     /* =========================
+     * 📏 결과 글자 수 제한 (무조건 OUTPUT_MAX 이하)
+     * ========================= */
+    /* 넘치는 문단에서 room 글자 안에 온전히 들어가는 문장까지만 남긴다. */
+    function cutAtSentence(paragraph, room) {
+        if (room < 20) return '';
+
+        /* 잘린 대사에 닫는 따옴표를 붙일 한 글자를 남겨 둔다. */
+        let part = splitLongParagraph(paragraph, room - 1)[0] || '';
+        if (!/[.!?…。]["”’」』)]*\*?$/.test(part)) return '';
+
+        if (!part.startsWith('*')) {
+            const count = mark => part.split(mark).length - 1;
+            if (count('"') % 2) part += '"';
+            else if (count('“') > count('”')) part += '”';
+        }
+
+        return part;
+    }
+
+    function trimToLimit(text, limit) {
+        const source = String(text || '').trim();
+        if (source.length <= limit) return source;
+
+        const kept = [];
+        let room = limit;
+
+        for (const paragraph of source.split(/\n\s*\n+/).map(item => item.trim()).filter(Boolean)) {
+            if (kept.length) room -= 2;
+
+            if (paragraph.length > room) {
+                const part = cutAtSentence(paragraph, room);
+                if (part) kept.push(part);
+                break;
+            }
+
+            kept.push(paragraph);
+            room -= paragraph.length;
+        }
+
+        /* 첫 문단부터 문장 끝을 못 찾을 만큼 길면 글자 수로 자른다. */
+        return kept.join('\n\n') || cutByLength(source, limit)[0].trim();
+    }
+
+    /* 줄 단위 프로필: 넘치는 뒷줄을 빼고, 내용 없이 남은 제목도 뺀다. */
+    function trimProfile(text, limit) {
+        const source = String(text || '').trim();
+        if (source.length <= limit) return source;
+
+        const lines = source.split('\n');
+        while (lines.length && lines.join('\n').length > limit) lines.pop();
+        while (lines.length && /^\s*(?:#+\s.*)?$/.test(lines[lines.length - 1])) lines.pop();
+
+        return lines.join('\n') || cutByLength(source, limit)[0].trim();
+    }
+
+    function buildShortenPrompt(text) {
+        return {
+            system: [
+                '너는 롤플레이 본문을 내용은 그대로 두고 분량만 줄이는 편집자다.',
+                '- 공백·줄바꿈·별표·따옴표를 모두 포함해 1,500자 안팎으로 줄인다. 1,800자를 절대 넘기지 않는다.',
+                '- 시점, 말투, 사건 순서, 감정선, 마지막 장면을 그대로 유지한다. 새 내용을 더하지 않는다.',
+                '- 대사는 되도록 그대로 살리고, 겹치는 묘사와 수식어부터 덜어 낸다.',
+                '- 지문 문단은 앞뒤에 별표 하나씩 붙인 *지문* 형식, 대사는 큰따옴표로 감싼 별도 문단이라는 형식을 지킨다. 문단 사이는 빈 줄로 띄운다.',
+                '- 문장을 중간에 끊지 않는다. 설명, 머리말, 글자 수 표기 없이 줄인 본문만 출력한다.'
+            ].join('\n'),
+            user: '[줄일 본문 — 현재 ' + text.length + '자]\n' + text
+        };
+    }
+
+    /* =========================
      * 크랙 서버에서 대화 불러오기 (정확한 턴 수, 최신부터 역순)
      * ========================= */
     function getCrackChatId() {
@@ -2869,6 +2946,7 @@
         lines.push('- 같은 표현, 같은 감정, 같은 행동을 반복하지 않는다.');
         lines.push('- 설명, 머리말, 코드블록 없이 완성된 본문만 출력한다.');
         lines.push('- 길이: ' + (LENGTHS[length] || LENGTHS.medium).guide);
+        lines.push('- [절대 규칙] 완성문 전체는 공백·줄바꿈·별표·따옴표를 모두 포함해 반드시 2000자 미만이다. 문체 규칙이나 피드백이 더 긴 분량을 요구해도 이 규칙이 우선한다. 분량이 넘칠 것 같으면 묘사를 줄여 장면을 온전히 마무리하고, 문장을 중간에 끊지 않는다.');
 
         const user = [
             '[현재 장면의 기준 — ' + (latestSceneSource || '판별 실패') + ']',
@@ -2894,7 +2972,7 @@
             '[이번 유저 행동]',
             action.trim() || '(없음)',
             '',
-            '직전 장면 전체의 흐름을 먼저 이해하고, 가장 자연스러운 반응 지점을 골라 현재 장면과 페르소나에 맞게 확장해. 마지막 문장만 기계적으로 받아치거나 특정 단어를 억지로 반복하지 마. 입력 초안이 장면과 충돌하면 핵심 의도만 살려 자연스럽게 고쳐 써.'
+            '직전 장면 전체의 흐름을 먼저 이해하고, 가장 자연스러운 반응 지점을 골라 현재 장면과 페르소나에 맞게 확장해. 마지막 문장만 기계적으로 받아치거나 특정 단어를 억지로 반복하지 마. 입력 초안이 장면과 충돌하면 핵심 의도만 살려 자연스럽게 고쳐 써. 완성문은 공백 포함 2000자 미만으로 끝내.'
         ].join('\n');
 
         return {
@@ -2920,7 +2998,7 @@
             '',
             '위 피드백을 가장 먼저 반영해서 같은 [이번 유저 대사]·[이번 유저 행동]을 처음부터 새로 써.',
             '- 피드백이 지적한 문제는 반드시 고친다. 피드백이 문제 삼지 않은 부분은 살려도 되지만, 이전 결과의 문장을 그대로 베끼지는 않는다.',
-            '- 피드백이 분량·말투·분위기·내용을 지정하면 길이 설정이나 문체 규칙보다 피드백을 우선한다.',
+            '- 피드백이 분량·말투·분위기·내용을 지정하면 길이 설정이나 문체 규칙보다 피드백을 우선한다. 단, 공백 포함 2000자 미만이라는 규칙은 피드백보다 우선한다.',
             '- 지문은 *별표*, 대사는 큰따옴표라는 출력 형식과 [시점] 규칙은 그대로 지킨다.',
             '- 피드백에 대한 대답이나 설명 없이 완성된 본문만 출력한다.'
         ].join('\n');
@@ -3030,6 +3108,7 @@
             '(지금 장면에 어떻게 끼어들 수 있는지 1~2문장)',
             '- 괄호 안 설명은 출력하지 않는다. 각 항목은 짧은 문장이나 - 불릿으로 쓴다.',
             '- 한 명당 700자 안팎으로 쓴다. 매번 참고 자료로 쓰이므로 군더더기를 넣지 않는다.',
+            '- 여러 명이어도 전체를 합쳐 공백 포함 2000자 미만으로 쓴다.',
             '- 한국어로 쓴다. 코드블록, 표, 머리말, 설명은 쓰지 않는다.'
         ].join('\n');
 
@@ -3083,7 +3162,7 @@
             ))
             .filter(Boolean);
 
-        return { name: names.join(', '), text: body };
+        return { name: names.join(', '), text: trimProfile(body, OUTPUT_MAX) };
     }
 
     /* =========================
@@ -5328,7 +5407,7 @@
         panel.id = PANEL_ID;
         panel.innerHTML = `
             <div id="se-head">
-                <span id="se-title">✨ 문장 부풀리기 · v6.27.0</span>
+                <span id="se-title">✨ 문장 부풀리기 · v6.28.0</span>
                 <button id="se-gear" type="button" title="설정">⚙️</button>
                 <button id="se-close" type="button" title="닫기">✕</button>
             </div>
@@ -7776,6 +7855,39 @@
             setTimeout(maybeAutoMemory, 300);
         }
 
+        /* 2000자 이상이면 한 번 줄여 달라고 하고, 그래도 넘치면 문장 끝에서 잘라 맞춘다.
+         * onDone(글, 줄이기 요청의 비용, 안내 문구) */
+        function fitOutput(text, onDone) {
+            if (text.length <= OUTPUT_MAX) {
+                onDone(text, null, '');
+                return;
+            }
+
+            flash('📏 ' + text.length.toLocaleString('ko-KR') + '자가 나와서 2000자 미만으로 줄이는 중…');
+            const prompt = buildShortenPrompt(text);
+
+            requestGemini(
+                prompt.system,
+                prompt.user,
+                '2000자 미만으로 줄이기',
+                (short, cost) => {
+                    onDone(
+                        trimToLimit(normalizeRoleplayItalics(short) || text, OUTPUT_MAX),
+                        cost,
+                        '📏 2000자 미만으로 줄였어요.'
+                    );
+                },
+                (error, info) => {
+                    onDone(
+                        trimToLimit(text, OUTPUT_MAX),
+                        info && info.cost,
+                        '📏 줄이기 요청이 안 돼서 2000자 미만이 되게 뒷부분을 잘랐어요.'
+                    );
+                },
+                { onNotice: message => flash(message), repeatGuard: 'skip' }
+            );
+        }
+
         let runBusy = false;
 
         /* reroll: 🔄 다시 뽑기에서 이유를 적었을 때만 { feedback, previous } */
@@ -7849,6 +7961,15 @@
                 goButton.disabled = false;
             };
 
+            const finish = (text, costInfo, message, error) => {
+                fitOutput(text, (fitted, fitCost, fitMessage) => {
+                    renderResult(fitted);
+                    refreshCost(fitCost || costInfo);
+                    releaseButton();
+                    flash([message, fitMessage, fitCost && fitCost.message].filter(Boolean).join('\n'), error);
+                });
+            };
+
             flash(reroll && reroll.feedback
                 ? '피드백을 반영해서 다시 쓰는 중… ✍️'
                 : '늘리는 중… ✍️');
@@ -7882,31 +8003,28 @@
                             repairUser,
                             '문장 부풀리기 자동 재교정',
                             (repaired, repairCost) => {
-                                const formattedRepair = normalizeRoleplayItalics(repaired);
-                                renderResult(formattedRepair);
-                                refreshCost(repairCost || costInfo);
-                                releaseButton();
-                                flash(
+                                finish(
+                                    normalizeRoleplayItalics(repaired),
+                                    repairCost || costInfo,
                                     repairCost
                                         ? '문맥에 맞게 자동 재교정했어요.\n' + repairCost.message
                                         : '문맥에 맞게 자동 재교정했어요.'
                                 );
                             },
                             error => {
-                                renderResult(formattedText);
-                                refreshCost(costInfo);
-                                releaseButton();
-                                flash('자동 재교정은 실패했지만 첫 결과를 표시했어요: ' + error, true);
+                                finish(
+                                    formattedText,
+                                    costInfo,
+                                    '자동 재교정은 실패했지만 첫 결과를 표시했어요: ' + error,
+                                    true
+                                );
                             },
                             { onNotice: message => flash(message) }
                         );
                         return;
                     }
 
-                    renderResult(formattedText);
-                    refreshCost(costInfo);
-                    releaseButton();
-                    flash(costInfo ? costInfo.message : '');
+                    finish(formattedText, costInfo, costInfo ? costInfo.message : '');
                 },
                 (error, info) => {
                     releaseButton();
